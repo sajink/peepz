@@ -212,6 +212,93 @@ public class SyncTests
     }
 
     [Fact]
+    public async Task Label_changes_go_in_one_call_per_label()
+    {
+        var more = Enumerable.Range(0, 150).Select(i => _google.AddPerson(new ContactData { Given = "P" + i })).ToList();
+        await _sync.CheckAsync(Me, _google);
+        foreach (var id in more) await Edit(id, d => d.Groups = [_clients]);
+        var writes = _google.Writes;
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(150, r.Contacts);
+        Assert.Empty(r.Failed);
+        Assert.Equal(1, _google.Writes - writes);                     // one members:modify, no per-person updates
+        Assert.All(more, id => Assert.Contains("contactGroups/" + _clients, _google.Peek(id)["memberships"]!.ToJsonString()));
+        Assert.All(await _store.ListContactsAsync(Me), x => Assert.False(x.HasEdits));
+
+        // The next check sees Google's new etags but nothing to merge or decide.
+        var check = await _sync.CheckAsync(Me, _google);
+        Assert.Equal(0, check.Updated);
+        Assert.Equal(0, check.Conflicts);
+    }
+
+    [Fact]
+    public async Task More_than_a_thousand_go_in_chunks()
+    {
+        var many = Enumerable.Range(0, 1200).Select(i => _google.AddPerson(new ContactData { Given = "P" + i })).ToList();
+        await _sync.CheckAsync(Me, _google);
+        await _sync.SaveDraftsAsync(Me, (await _store.ListContactsAsync(Me)).Where(x => many.Contains(x.Id))
+            .Select(x => { var d = x.Base.Clone(); d.Groups = [_clients]; return (x.Id, d); }));
+        var calls = _google.GroupCalls;
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(1200, r.Contacts);
+        Assert.Equal(2, _google.GroupCalls - calls);
+    }
+
+    [Fact]
+    public async Task Label_and_field_edits_on_one_contact_both_reach_google()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_sofia, d => { d.Title = "Founder"; d.Groups = [_clients]; });
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(1, r.Contacts);
+        var p = _google.Peek(_sofia);
+        Assert.Equal("Founder", (string)p["organizations"]![0]!["title"]!);
+        Assert.Contains("contactGroups/" + _clients, p["memberships"]!.ToJsonString());
+        var row = await Row(_sofia);
+        Assert.False(row.HasEdits);
+        Assert.Empty(row.Merged);                                       // our own label change isn't reported as Google's
+    }
+
+    [Fact]
+    public async Task Removing_from_a_label_goes_in_bulk_too()
+    {
+        var kochi = _google.AddGroup("Kochi meetup");
+        var ids = Enumerable.Range(0, 5).Select(i => _google.AddPerson(new ContactData { Given = "K" + i, Groups = [kochi] })).ToList();
+        await _sync.CheckAsync(Me, _google);
+        foreach (var id in ids) await Edit(id, d => d.Groups = []);
+        var calls = _google.GroupCalls;
+
+        await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(1, _google.GroupCalls - calls);
+        Assert.All(ids, id => Assert.DoesNotContain("contactGroups/" + kochi, _google.Peek(id)["memberships"]!.ToJsonString()));
+        Assert.All(ids, id => Assert.Contains("contactGroups/myContacts", _google.Peek(id)["memberships"]!.ToJsonString()));
+    }
+
+    [Fact]
+    public async Task Contact_deleted_in_google_fails_alone_and_the_rest_of_the_label_goes()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_kiran, d => d.Groups = [_clients]);
+        await Edit(_fatima, d => d.Groups = [_clients]);
+        _google.DeleteOutside(_kiran);
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(1, r.Contacts);
+        var f = Assert.Single(r.Failed);
+        Assert.Equal(_kiran, f.Id);
+        Assert.True((await Row(_kiran)).HasEdits);                     // still in the push list
+        Assert.False((await Row(_fatima)).HasEdits);
+    }
+
+    [Fact]
     public async Task Saving_a_draft_equal_to_google_clears_it()
     {
         await _sync.CheckAsync(Me, _google);

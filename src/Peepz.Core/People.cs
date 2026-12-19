@@ -17,7 +17,17 @@ public interface IPeopleApi
     Task<JsonObject> CreatePersonAsync(JsonObject person, CancellationToken ct = default);
     Task<GoogleGroup> CreateGroupAsync(string name, CancellationToken ct = default);
     Task<GoogleGroup> RenameGroupAsync(string resourceName, string etag, string name, CancellationToken ct = default);
+    /// <summary>
+    /// Adds and removes people in one user group, up to <see cref="MaxGroupModify"/> of each per call.
+    /// Membership is a set, so this needs no etag and can't overwrite anything else on the person.
+    /// </summary>
+    Task<GroupModifyResult> ModifyGroupMembersAsync(string groupResourceName, IReadOnlyCollection<string> add, IReadOnlyCollection<string> remove, CancellationToken ct = default);
+
+    const int MaxGroupModify = 1000;
 }
+
+/// <summary>People Google didn't find, and people it wouldn't remove because it's their last group.</summary>
+public sealed record GroupModifyResult(List<string> NotFound, List<string> CannotRemove);
 
 public sealed record ConnectionsPage(List<JsonObject> People, string? NextSyncToken);
 /// <summary>A user contact group. System groups (My Contacts, Starred…) are never returned.</summary>

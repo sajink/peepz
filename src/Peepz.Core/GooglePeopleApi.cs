@@ -65,6 +65,16 @@ public sealed class GooglePeopleApi(HttpClient http, Func<CancellationToken, Tas
             ["updateGroupFields"] = "name",
         }, ct));
 
+    public async Task<GroupModifyResult> ModifyGroupMembersAsync(string groupResourceName, IReadOnlyCollection<string> add, IReadOnlyCollection<string> remove, CancellationToken ct = default)
+    {
+        var body = new JsonObject();
+        if (add.Count > 0) body["resourceNamesToAdd"] = new JsonArray([.. add.Select(r => (JsonNode)r)]);
+        if (remove.Count > 0) body["resourceNamesToRemove"] = new JsonArray([.. remove.Select(r => (JsonNode)r)]);
+        var res = await Send(HttpMethod.Post, $"{groupResourceName}/members:modify", body, ct);
+        static List<string> Names(JsonNode? n) => (n as JsonArray ?? []).Select(x => x?.GetValue<string>()).OfType<string>().ToList();
+        return new GroupModifyResult(Names(res["notFoundResourceNames"]), Names(res["canNotRemoveLastContactGroupResourceNames"]));
+    }
+
     private static GoogleGroup ToGroup(JsonObject g) => new((string)g["resourceName"]!, (string?)g["name"] ?? "", (string?)g["etag"] ?? "");
 
     private async Task<JsonObject> Send(HttpMethod method, string url, JsonObject? body, CancellationToken ct)

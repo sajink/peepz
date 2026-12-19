@@ -169,22 +169,29 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
         string Resource(string g) => "contactGroups/" + g;
 
         var rows = await store.ListContactsAsync(account, ct);
-        int pushed = 0, newConflicts = 0;
+        int newConflicts = 0;
+        var pushed = new HashSet<string>();
         var held = rows.Count(r => r.Held && r.HasEdits);
-        foreach (var row in rows.Where(r => r.HasEdits && !r.Held).ToList())
+        var waiting = rows.Where(r => r.HasEdits && !r.Held).ToList();
+        // A draft can't point at a group whose creation failed.
+        foreach (var r in waiting) r.Draft?.Groups.RemoveAll(g => !userGroupIds.Contains(g));
+
+        // Label changes first, in bulk: one call per label instead of one per person.
+        var skip = await PushMembershipsAsync(account, api, waiting.Where(r => !r.Recreate && r.Draft is not null).ToList(), pushed, failed, ct);
+
+        // Everything else one contact at a time, checked against Google's latest copy.
+        foreach (var row in waiting.Where(r => !skip.Contains(r.Id) && r.HasEdits))
         {
             var name = DisplayName(row.Current);
             try
             {
-                // A draft can't point at a group whose creation failed.
-                row.Draft?.Groups.RemoveAll(g => !userGroupIds.Contains(g));
                 if (row.Recreate)
                 {
                     var created = await api.CreatePersonAsync(PersonMapper.NewPerson(row.Current, userGroupIds, Resource), ct);
                     var m = PersonMapper.FromPerson(created, userGroupIds);
                     await store.DeleteContactsAsync(account, [row.Id], ct);
                     await store.SaveContactsAsync(account, [new ContactRow { Id = m.Id, Etag = m.Etag, Base = m.Data, Photo = m.Photo }], ct);
-                    pushed++;
+                    pushed.Add(row.Id);
                     continue;
                 }
 
@@ -192,9 +199,10 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
                 var latest = PersonMapper.FromPerson(fresh, userGroupIds);
                 if (latest.Etag != row.Etag)
                 {
+                    // Also true after this push's own label changes, which then merge as no change.
                     var outcome = ContactMerge.Merge(row, latest.Data, latest.Etag, latest.UpdatedAt);
-                    row.Merged = [.. outcome.Merged];
-                    if (row.Held) { newConflicts += outcome.Conflicts.Count; held++; await store.SaveContactsAsync(account, [row], ct); continue; }
+                    row.Merged = [.. outcome.Merged.Except(pushed.Contains(row.Id) ? ["groups"] : [])];
+                    if (row.Held) { newConflicts += outcome.Conflicts.Count; held++; pushed.Remove(row.Id); await store.SaveContactsAsync(account, [row], ct); continue; }
                 }
                 var fields = row.Draft is null ? [] : ContactFields.Changed(row.Base, row.Draft).ToList();
                 if (fields.Count == 0) { row.Tidy(); await store.SaveContactsAsync(account, [row], ct); continue; }
@@ -203,24 +211,86 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
                 var updated = PersonMapper.FromPerson(await api.UpdatePersonAsync(row.ResourceName, body, mask, ct), userGroupIds);
                 row.Base = updated.Data; row.Draft = null; row.Etag = updated.Etag; row.Photo = updated.Photo; row.Merged = [];
                 await store.SaveContactsAsync(account, [row], ct);
-                pushed++;
+                pushed.Add(row.Id);
             }
             catch (EtagMismatchException)
             {
+                pushed.Remove(row.Id);
                 failed.Add(new(row.Id, name, "Changed in Google while pushing. Check Google, then push again."));
             }
             catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
+                pushed.Remove(row.Id);
                 row.GoneAt = _clock.GetUtcNow();
                 await store.SaveContactsAsync(account, [row], ct);
                 held++; newConflicts++;
             }
             catch (HttpRequestException ex)
             {
+                pushed.Remove(row.Id);
                 failed.Add(new(row.Id, name, ex.Message));
             }
         }
-        return new PushResult(pushed, groups.Count(g => g.Pushed), held, failed, newConflicts);
+        return new PushResult(pushed.Count, groups.Count(g => g.Pushed), held, failed, newConflicts);
+    }
+
+    /// <summary>
+    /// Sends every label added or removed in <paramref name="rows"/> with members:modify, up to 1000 people
+    /// per call. Membership is a set, so there's nothing in Google to overwrite and no etag check is needed.
+    /// Returns the contacts that failed, which the one-by-one pass then leaves alone.
+    /// </summary>
+    private async Task<HashSet<string>> PushMembershipsAsync(string account, IPeopleApi api, List<ContactRow> rows, HashSet<string> pushed, List<PushFailure> failed, CancellationToken ct)
+    {
+        var adds = new Dictionary<string, List<ContactRow>>();
+        var removes = new Dictionary<string, List<ContactRow>>();
+        foreach (var r in rows)
+        {
+            foreach (var g in r.Draft!.Groups.Except(r.Base.Groups)) (adds.TryGetValue(g, out var l) ? l : adds[g] = []).Add(r);
+            foreach (var g in r.Base.Groups.Except(r.Draft.Groups)) (removes.TryGetValue(g, out var l) ? l : removes[g] = []).Add(r);
+        }
+
+        var bad = new Dictionary<string, (ContactRow Row, string Message)>();
+        var touched = new Dictionary<string, ContactRow>();
+        foreach (var g in adds.Keys.Union(removes.Keys))
+        {
+            var toAdd = adds.GetValueOrDefault(g) ?? [];
+            var toRemove = removes.GetValueOrDefault(g) ?? [];
+            for (var i = 0; i < Math.Max(toAdd.Count, toRemove.Count); i += IPeopleApi.MaxGroupModify)
+            {
+                var a = toAdd.Skip(i).Take(IPeopleApi.MaxGroupModify).ToList();
+                var d = toRemove.Skip(i).Take(IPeopleApi.MaxGroupModify).ToList();
+                try
+                {
+                    var res = await api.ModifyGroupMembersAsync("contactGroups/" + g, a.Select(r => r.ResourceName).ToList(), d.Select(r => r.ResourceName).ToList(), ct);
+                    var notFound = res.NotFound.ToHashSet();
+                    var stuck = res.CannotRemove.ToHashSet();
+                    foreach (var r in a)
+                    {
+                        if (notFound.Contains(r.ResourceName)) { bad[r.Id] = (r, "Not found in Google. Check Google to see what happened."); continue; }
+                        if (!r.Base.Groups.Contains(g)) r.Base.Groups.Add(g);
+                        touched[r.Id] = r;
+                    }
+                    foreach (var r in d)
+                    {
+                        if (notFound.Contains(r.ResourceName)) { bad[r.Id] = (r, "Not found in Google. Check Google to see what happened."); continue; }
+                        if (stuck.Contains(r.ResourceName)) { bad[r.Id] = (r, "Google won't take a contact out of its last group."); continue; }
+                        r.Base.Groups.Remove(g);
+                        touched[r.Id] = r;
+                    }
+                }
+                catch (HttpRequestException ex)
+                {
+                    foreach (var r in a.Concat(d)) bad[r.Id] = (r, ex.Message);
+                }
+            }
+        }
+
+        // Google's copy now has these labels; a contact with nothing else changed drops off the push list.
+        foreach (var r in touched.Values) r.Tidy();
+        await store.SaveContactsAsync(account, touched.Values, ct);
+        foreach (var r in touched.Values) if (!bad.ContainsKey(r.Id)) pushed.Add(r.Id);
+        foreach (var (id, (r, message)) in bad) failed.Add(new(id, DisplayName(r.Current), message));
+        return [.. bad.Keys];
     }
 
     private sealed record PushedGroup(string Id, bool Created, bool Pushed);

@@ -182,6 +182,40 @@ public sealed class FakePeopleApi : IPeopleApi
         }
     }
 
+    public Task<GroupModifyResult> ModifyGroupMembersAsync(string groupResourceName, IReadOnlyCollection<string> add, IReadOnlyCollection<string> remove, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            if (add.Count > IPeopleApi.MaxGroupModify || remove.Count > IPeopleApi.MaxGroupModify)
+                throw new HttpRequestException("Too many members in one call", null, System.Net.HttpStatusCode.BadRequest);
+            if (!_groups.ContainsKey(groupResourceName["contactGroups/".Length..]))
+                throw new HttpRequestException("Group not found", null, System.Net.HttpStatusCode.NotFound);
+            Writes++;
+            GroupCalls++;
+            var notFound = new List<string>();
+            foreach (var (names, adding) in new[] { (add, true), (remove, false) })
+                foreach (var rn in names)
+                {
+                    var id = rn["people/".Length..];
+                    if (!_people.TryGetValue(id, out var e) || e.Deleted) { notFound.Add(rn); continue; }
+                    var p = (JsonObject)e.Person.DeepClone();
+                    var m = p["memberships"] as JsonArray ?? [];
+                    var has = m.Any(x => (string?)x?["contactGroupMembership"]?["contactGroupResourceName"] == groupResourceName);
+                    if (adding && !has)
+                        m.Add(new JsonObject { ["contactGroupMembership"] = new JsonObject { ["contactGroupResourceName"] = groupResourceName } });
+                    else if (!adding && has)
+                        foreach (var x in m.Where(x => (string?)x?["contactGroupMembership"]?["contactGroupResourceName"] == groupResourceName).ToList()) m.Remove(x);
+                    else continue;
+                    p["memberships"] = m;
+                    Store(id, p);
+                }
+            return Task.FromResult(new GroupModifyResult(notFound, []));
+        }
+    }
+
+    /// <summary>members:modify calls made, for tests.</summary>
+    public int GroupCalls { get; private set; }
+
     // ------------------------------------------------------------------ helpers
 
     private JsonObject Store(string id, JsonObject p)
