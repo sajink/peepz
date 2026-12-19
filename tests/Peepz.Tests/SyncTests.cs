@@ -1,0 +1,222 @@
+using System.Text.Json.Nodes;
+using Peepz.Core;
+
+namespace Peepz.Tests;
+
+public class SyncTests
+{
+    private const string Me = "acct";
+    private readonly MemoryStore _store = new();
+    private readonly FakePeopleApi _google = new();
+    private readonly SyncService _sync;
+    private readonly string _clients;
+    private readonly string _sofia, _kiran, _fatima;
+
+    public SyncTests()
+    {
+        _sync = new SyncService(_store);
+        _clients = _google.AddGroup("Clients");
+        _sofia = _google.AddPerson(new ContactData { Given = "Sofia", Family = "Lopez", Title = "Partner", Company = "Halden" });
+        _kiran = _google.AddPerson(new ContactData { Given = "Kiran", Family = "Joseph", Phones = [new() { Value = "+91 98450 12345", Type = "mobile" }] });
+        _fatima = _google.AddPerson(new ContactData { Given = "Fatima", Family = "Rao" });
+    }
+
+    private async Task<ContactRow> Row(string id) => (await _store.GetContactAsync(Me, id))!;
+    private async Task Edit(string id, Action<ContactData> change)
+    {
+        var r = await Row(id);
+        var d = r.Current.Clone();
+        change(d);
+        await _sync.SaveDraftsAsync(Me, [(id, d)]);
+    }
+    private static void Title(JsonObject p, string t) => p["organizations"]![0]!["title"] = t;
+
+    [Fact]
+    public async Task First_check_imports_everyone_without_marking_them_new()
+    {
+        var r = await _sync.CheckAsync(Me, _google);
+        Assert.Equal(0, r.Added);
+        Assert.True(r.FullPull);
+        var rows = await _store.ListContactsAsync(Me);
+        Assert.Equal(3, rows.Count);
+        Assert.All(rows, x => Assert.False(x.Fresh));
+        Assert.Single(await _store.ListGroupsAsync(Me));
+        Assert.NotNull((await _store.GetAccountAsync(Me)).SyncToken);
+    }
+
+    [Fact]
+    public async Task Later_check_brings_only_changes()
+    {
+        await _sync.CheckAsync(Me, _google);
+        var asha = _google.AddPerson(new ContactData { Given = "Asha" });
+        _google.EditOutside(_sofia, p => Title(p, "Senior Partner"));
+
+        var r = await _sync.CheckAsync(Me, _google);
+
+        Assert.Equal(1, r.Added);
+        Assert.Equal(1, r.Updated);
+        Assert.False(r.FullPull);
+        Assert.True((await Row(asha)).Fresh);
+        Assert.Equal("Senior Partner", (await Row(_sofia)).Base.Title);
+    }
+
+    [Fact]
+    public async Task Push_sends_only_changed_fields_and_clears_the_list()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_sofia, d => { d.Title = "Founder"; d.Groups = [_clients]; });
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(1, r.Contacts);
+        Assert.Empty(r.Failed);
+        var g = PersonMapper.FromPerson(_google.Peek(_sofia), new HashSet<string> { _clients }).Data;
+        Assert.Equal("Founder", g.Title);
+        Assert.Equal("Halden", g.Company);
+        Assert.Equal([_clients], g.Groups);
+        // My Contacts membership survives the push.
+        Assert.Contains("contactGroups/myContacts", _google.Peek(_sofia)["memberships"]!.ToJsonString());
+        var row = await Row(_sofia);
+        Assert.Null(row.Draft);
+        Assert.False(row.HasEdits);
+    }
+
+    [Fact]
+    public async Task Conflicted_contacts_are_held_back_and_others_still_push()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_sofia, d => d.Title = "Founder");
+        await Edit(_fatima, d => d.Company = "Rao & Co");
+        _google.EditOutside(_sofia, p => Title(p, "Creative Director"));
+
+        var check = await _sync.CheckAsync(Me, _google);
+        Assert.Equal(1, check.Conflicts);
+
+        var r = await _sync.PushAsync(Me, _google);
+        Assert.Equal(1, r.Contacts);
+        Assert.Equal(1, r.Held);
+        Assert.Equal("Creative Director", (string)_google.Peek(_sofia)["organizations"]![0]!["title"]!);
+        Assert.Equal("Rao & Co", (string)_google.Peek(_fatima)["organizations"]![0]!["name"]!);
+
+        await _sync.ResolveAsync(Me, _sofia, "title", "mine");
+        r = await _sync.PushAsync(Me, _google);
+        Assert.Equal(1, r.Contacts);
+        Assert.Equal("Founder", (string)_google.Peek(_sofia)["organizations"]![0]!["title"]!);
+    }
+
+    [Fact]
+    public async Task Change_in_google_after_the_check_is_caught_at_push()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_sofia, d => d.Title = "Founder");
+        _google.EditOutside(_sofia, p => Title(p, "Creative Director"));   // no check in between
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(0, r.Contacts);
+        Assert.Equal(1, r.NewConflicts);
+        Assert.Equal("Creative Director", (string)_google.Peek(_sofia)["organizations"]![0]!["title"]!);
+        Assert.True((await Row(_sofia)).Held);
+    }
+
+    [Fact]
+    public async Task Unrelated_google_change_after_the_check_merges_at_push()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_kiran, d => d.Company = "Cardamom Labs");
+        _google.EditOutside(_kiran, p => p["phoneNumbers"] = new JsonArray(new JsonObject { ["value"] = "+91 90000 11111", ["type"] = "mobile" }));
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(1, r.Contacts);
+        var p = _google.Peek(_kiran);
+        Assert.Equal("Cardamom Labs", (string)p["organizations"]![0]!["name"]!);
+        Assert.Equal("+91 90000 11111", (string)p["phoneNumbers"]![0]!["value"]!);   // Google's phone wasn't overwritten
+    }
+
+    [Fact]
+    public async Task Deleted_in_google_goes_unless_you_had_edits()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_fatima, d => d.Notes = "Call back in Jan");
+        _google.DeleteOutside(_fatima);
+        _google.DeleteOutside(_kiran);
+
+        var r = await _sync.CheckAsync(Me, _google);
+
+        Assert.Equal(1, r.Removed);
+        Assert.Equal(1, r.Conflicts);
+        Assert.Null(await Row(_kiran));
+        Assert.NotNull((await Row(_fatima)).GoneAt);
+
+        await _sync.ResolveAsync(Me, _fatima, null, "recreate");
+        var push = await _sync.PushAsync(Me, _google);
+        Assert.Equal(1, push.Contacts);
+        var rows = await _store.ListContactsAsync(Me);
+        var back = Assert.Single(rows, x => x.Base.Given == "Fatima");
+        Assert.NotEqual(_fatima, back.Id);
+        Assert.Equal("Call back in Jan", back.Base.Notes);
+        Assert.False(back.HasEdits);
+    }
+
+    [Fact]
+    public async Task New_group_is_created_in_google_before_members_are_pushed()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await _store.SaveGroupsAsync(Me, [new GroupRow { Id = "new-abc", Name = "Kochi meetup 2026" }]);
+        await Edit(_kiran, d => d.Groups = ["new-abc"]);
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(1, r.Groups);
+        Assert.Equal(1, r.Contacts);
+        var groups = await _store.ListGroupsAsync(Me);
+        var made = Assert.Single(groups, g => g.Name == "Kochi meetup 2026");
+        Assert.False(made.Created);
+        Assert.Equal([made.Id], (await Row(_kiran)).Base.Groups);
+        Assert.Contains("contactGroups/" + made.Id, _google.Peek(_kiran)["memberships"]!.ToJsonString());
+    }
+
+    [Fact]
+    public async Task Expired_sync_token_falls_back_to_a_full_pull()
+    {
+        await _sync.CheckAsync(Me, _google);
+        var acct = await _store.GetAccountAsync(Me);
+        acct.SyncToken = "expired";
+        await _store.SaveAccountAsync(Me, acct);
+        _google.DeleteOutside(_kiran);
+
+        var r = await _sync.CheckAsync(Me, _google);
+
+        Assert.True(r.FullPull);
+        Assert.Equal(1, r.Removed);
+        Assert.Null(await Row(_kiran));
+    }
+
+    [Fact]
+    public async Task Discard_puts_everything_back_to_googles_copy()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_sofia, d => d.Title = "Founder");
+        await Edit(_kiran, d => d.Title = "CTO");
+        _google.EditOutside(_kiran, p => p["organizations"] = new JsonArray(new JsonObject { ["title"] = "CEO" }));
+        await _sync.CheckAsync(Me, _google);
+        Assert.True((await Row(_kiran)).Held);
+
+        await _sync.DiscardAllAsync(Me);
+
+        Assert.False((await Row(_sofia)).HasEdits);
+        var kiran = await Row(_kiran);
+        Assert.False(kiran.Held);
+        Assert.Equal("CEO", kiran.Base.Title);
+    }
+
+    [Fact]
+    public async Task Saving_a_draft_equal_to_google_clears_it()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_sofia, d => d.Title = "Founder");
+        await Edit(_sofia, d => d.Title = "Partner");
+        Assert.Null((await Row(_sofia)).Draft);
+    }
+}

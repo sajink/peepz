@@ -1,0 +1,326 @@
+using System.Net;
+
+namespace Peepz.Core;
+
+public sealed record CheckResult(int Added, int Updated, int Removed, int Conflicts, bool FullPull);
+public sealed record PushFailure(string Id, string Name, string Message);
+public sealed record PushResult(int Contacts, int Groups, int Held, List<PushFailure> Failed, int NewConflicts);
+
+/// <summary>
+/// Moves changes between peepz and Google. Nothing here runs on a timer: <see cref="CheckAsync"/> and
+/// <see cref="PushAsync"/> run only when the person asks.
+/// </summary>
+public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
+{
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+
+    // ------------------------------------------------------------------ check Google
+
+    /// <summary>
+    /// Pulls what changed in Google since the last check (all of it on the first check, or when the sync
+    /// token has expired) and merges it three ways. Fields only Google changed update silently.
+    /// </summary>
+    public async Task<CheckResult> CheckAsync(string account, IPeopleApi api, CancellationToken ct = default)
+    {
+        var acct = await store.GetAccountAsync(account, ct);
+        var groups = await SyncGroupsAsync(account, api, ct);
+        var userGroupIds = groups.Select(g => g.Id).ToHashSet();
+
+        var full = acct.SyncToken is null;
+        ConnectionsPage page;
+        try { page = await api.ListConnectionsAsync(acct.SyncToken, ct); }
+        catch (SyncTokenExpiredException) { full = true; page = await api.ListConnectionsAsync(null, ct); }
+
+        var rows = (await store.ListContactsAsync(account, ct)).ToDictionary(r => r.Id);
+        var firstImport = rows.Count == 0;
+        var save = new Dictionary<string, ContactRow>();
+        var delete = new List<string>();
+        int added = 0, updated = 0, removed = 0, conflicts = 0;
+
+        // "New" and "merged" describe the latest check only.
+        foreach (var r in rows.Values.Where(r => r.Fresh || r.Merged.Count > 0))
+        {
+            r.Fresh = false; r.Merged = [];
+            save[r.Id] = r;
+        }
+
+        var seen = new HashSet<string>();
+        foreach (var person in page.People)
+        {
+            var m = PersonMapper.FromPerson(person, userGroupIds);
+            seen.Add(m.Id);
+            rows.TryGetValue(m.Id, out var row);
+            if (m.Deleted)
+            {
+                if (row is null) continue;
+                if (Gone(row, m.UpdatedAt)) { save[row.Id] = row; conflicts++; }
+                else { delete.Add(row.Id); save.Remove(row.Id); removed++; }
+                continue;
+            }
+            if (row is null)
+            {
+                save[m.Id] = new ContactRow { Id = m.Id, Etag = m.Etag, Base = m.Data, Photo = m.Photo, Fresh = !firstImport };
+                added++;
+                continue;
+            }
+            row.Photo = m.Photo;
+            if (row.Etag == m.Etag && row.GoneAt is null) { continue; }
+            row.GoneAt = null;
+            var outcome = ContactMerge.Merge(row, m.Data, m.Etag, m.UpdatedAt);
+            row.Merged = [.. outcome.Merged];
+            if (outcome.Merged.Count > 0) updated++;
+            conflicts += outcome.Conflicts.Count;
+            save[row.Id] = row;
+        }
+
+        // A full pull lists everyone who still exists, so anyone missing was deleted in Google.
+        if (full && !firstImport)
+            foreach (var row in rows.Values.Where(r => !seen.Contains(r.Id) && !r.Recreate))
+            {
+                if (Gone(row, _clock.GetUtcNow())) { save[row.Id] = row; conflicts++; }
+                else { delete.Add(row.Id); save.Remove(row.Id); removed++; }
+            }
+
+        await store.SaveContactsAsync(account, save.Values, ct);
+        if (delete.Count > 0) await store.DeleteContactsAsync(account, delete, ct);
+        acct.SyncToken = page.NextSyncToken;
+        acct.LastCheck = _clock.GetUtcNow();
+        await store.SaveAccountAsync(account, acct, ct);
+        return new CheckResult(firstImport ? 0 : added, updated, removed, conflicts, full);
+    }
+
+    // Deleted in Google: a conflict when you have edits waiting, otherwise it just goes.
+    private static bool Gone(ContactRow row, DateTimeOffset at)
+    {
+        if (!row.HasEdits) return false;
+        row.GoneAt = at;
+        row.Recreate = false;
+        return true;
+    }
+
+    private async Task<List<GroupRow>> SyncGroupsAsync(string account, IPeopleApi api, CancellationToken ct)
+    {
+        var local = (await store.ListGroupsAsync(account, ct)).ToDictionary(g => g.Id);
+        var remote = await api.ListGroupsAsync(ct);
+        var save = new List<GroupRow>();
+        foreach (var g in remote)
+        {
+            if (local.TryGetValue(g.Id, out var row))
+            {
+                if (row.BaseName == g.Name && row.Etag == g.Etag) continue;
+                if (row.Name == row.BaseName) row.Name = g.Name;   // not renamed here: follow Google
+                row.BaseName = g.Name; row.Etag = g.Etag;
+            }
+            else
+            {
+                row = new GroupRow { Id = g.Id, Name = g.Name, BaseName = g.Name, Etag = g.Etag, Hue = HueFor(local.Count) };
+                local[g.Id] = row;
+            }
+            save.Add(row);
+        }
+        var gone = local.Values.Where(g => !g.Created && remote.All(r => r.Id != g.Id)).Select(g => g.Id).ToList();
+        if (save.Count > 0) await store.SaveGroupsAsync(account, save, ct);
+        if (gone.Count > 0)
+        {
+            await store.DeleteGroupsAsync(account, gone, ct);
+            foreach (var id in gone) local.Remove(id);
+            await StripGroupsAsync(account, gone.ToHashSet(), ct);
+        }
+        return [.. local.Values];
+    }
+
+    private async Task StripGroupsAsync(string account, HashSet<string> ids, CancellationToken ct)
+    {
+        var touched = new List<ContactRow>();
+        foreach (var r in await store.ListContactsAsync(account, ct))
+        {
+            var before = r.Base.Groups.Count + (r.Draft?.Groups.Count ?? 0);
+            r.Base.Groups.RemoveAll(ids.Contains);
+            r.Draft?.Groups.RemoveAll(ids.Contains);
+            if (r.Base.Groups.Count + (r.Draft?.Groups.Count ?? 0) != before) { r.Tidy(); touched.Add(r); }
+        }
+        if (touched.Count > 0) await store.SaveContactsAsync(account, touched, ct);
+    }
+
+    /// <summary>Drops a group made here that hasn't been pushed, and takes it out of every draft.</summary>
+    public async Task<bool> RemoveCreatedGroupAsync(string account, string id, CancellationToken ct = default)
+    {
+        var g = (await store.ListGroupsAsync(account, ct)).FirstOrDefault(x => x.Id == id);
+        if (g is null || !g.Created) return false;
+        await store.DeleteGroupsAsync(account, [id], ct);
+        await StripGroupsAsync(account, [id], ct);
+        return true;
+    }
+
+    /// <summary>Colour for the n-th group: golden-angle steps keep neighbours far apart on the colour wheel.</summary>
+    public static int HueFor(int n) => (n * 137 + 15) % 360;
+
+    // ------------------------------------------------------------------ push
+
+    /// <summary>
+    /// Sends every waiting change, one contact at a time. Each contact is re-read first: if Google changed it
+    /// since the last check, it goes through the same merge, and a new conflict holds it back.
+    /// </summary>
+    public async Task<PushResult> PushAsync(string account, IPeopleApi api, CancellationToken ct = default)
+    {
+        var failed = new List<PushFailure>();
+        var groups = await PushGroupsAsync(account, api, failed, ct);
+        var userGroupIds = groups.Where(g => !g.Created).Select(g => g.Id).ToHashSet();
+        string Resource(string g) => "contactGroups/" + g;
+
+        var rows = await store.ListContactsAsync(account, ct);
+        int pushed = 0, newConflicts = 0;
+        var held = rows.Count(r => r.Held && r.HasEdits);
+        foreach (var row in rows.Where(r => r.HasEdits && !r.Held).ToList())
+        {
+            var name = DisplayName(row.Current);
+            try
+            {
+                // A draft can't point at a group whose creation failed.
+                row.Draft?.Groups.RemoveAll(g => !userGroupIds.Contains(g));
+                if (row.Recreate)
+                {
+                    var created = await api.CreatePersonAsync(PersonMapper.NewPerson(row.Current, userGroupIds, Resource), ct);
+                    var m = PersonMapper.FromPerson(created, userGroupIds);
+                    await store.DeleteContactsAsync(account, [row.Id], ct);
+                    await store.SaveContactsAsync(account, [new ContactRow { Id = m.Id, Etag = m.Etag, Base = m.Data, Photo = m.Photo }], ct);
+                    pushed++;
+                    continue;
+                }
+
+                var fresh = await api.GetPersonAsync(row.ResourceName, ct);
+                var latest = PersonMapper.FromPerson(fresh, userGroupIds);
+                if (latest.Etag != row.Etag)
+                {
+                    var outcome = ContactMerge.Merge(row, latest.Data, latest.Etag, latest.UpdatedAt);
+                    row.Merged = [.. outcome.Merged];
+                    if (row.Held) { newConflicts += outcome.Conflicts.Count; held++; await store.SaveContactsAsync(account, [row], ct); continue; }
+                }
+                var fields = row.Draft is null ? [] : ContactFields.Changed(row.Base, row.Draft).ToList();
+                if (fields.Count == 0) { row.Tidy(); await store.SaveContactsAsync(account, [row], ct); continue; }
+
+                var (body, mask) = PersonMapper.ApplyTo(fresh, row.Draft!, fields, userGroupIds, Resource);
+                var updated = PersonMapper.FromPerson(await api.UpdatePersonAsync(row.ResourceName, body, mask, ct), userGroupIds);
+                row.Base = updated.Data; row.Draft = null; row.Etag = updated.Etag; row.Photo = updated.Photo; row.Merged = [];
+                await store.SaveContactsAsync(account, [row], ct);
+                pushed++;
+            }
+            catch (EtagMismatchException)
+            {
+                failed.Add(new(row.Id, name, "Changed in Google while pushing. Check Google, then push again."));
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                row.GoneAt = _clock.GetUtcNow();
+                await store.SaveContactsAsync(account, [row], ct);
+                held++; newConflicts++;
+            }
+            catch (HttpRequestException ex)
+            {
+                failed.Add(new(row.Id, name, ex.Message));
+            }
+        }
+        return new PushResult(pushed, groups.Count(g => g.Pushed), held, failed, newConflicts);
+    }
+
+    private sealed record PushedGroup(string Id, bool Created, bool Pushed);
+
+    private async Task<List<PushedGroup>> PushGroupsAsync(string account, IPeopleApi api, List<PushFailure> failed, CancellationToken ct)
+    {
+        var result = new List<PushedGroup>();
+        foreach (var g in await store.ListGroupsAsync(account, ct))
+        {
+            try
+            {
+                if (g.Created)
+                {
+                    var made = await api.CreateGroupAsync(g.Name, ct);
+                    await store.SaveGroupsAsync(account, [new GroupRow { Id = made.Id, Name = made.Name, BaseName = made.Name, Etag = made.Etag, Hue = g.Hue }], ct);
+                    await store.DeleteGroupsAsync(account, [g.Id], ct);
+                    await RenameGroupIdAsync(account, g.Id, made.Id, ct);
+                    result.Add(new(made.Id, false, true));
+                }
+                else if (g.Name != g.BaseName)
+                {
+                    var renamed = await api.RenameGroupAsync(g.ResourceName, g.Etag, g.Name, ct);
+                    g.BaseName = g.Name = renamed.Name; g.Etag = renamed.Etag;
+                    await store.SaveGroupsAsync(account, [g], ct);
+                    result.Add(new(g.Id, false, true));
+                }
+                else result.Add(new(g.Id, false, false));
+            }
+            catch (Exception ex) when (ex is HttpRequestException or EtagMismatchException)
+            {
+                failed.Add(new(g.Id, g.Name, ex is EtagMismatchException ? "Group changed in Google. Check Google, then push again." : ex.Message));
+                result.Add(new(g.Id, g.Created, false));
+            }
+        }
+        return result;
+    }
+
+    private async Task RenameGroupIdAsync(string account, string from, string to, CancellationToken ct)
+    {
+        var touched = new List<ContactRow>();
+        foreach (var r in await store.ListContactsAsync(account, ct))
+        {
+            if (r.Draft?.Groups.Contains(from) != true) continue;
+            r.Draft.Groups = r.Draft.Groups.Select(g => g == from ? to : g).ToList();
+            touched.Add(r);
+        }
+        if (touched.Count > 0) await store.SaveContactsAsync(account, touched, ct);
+    }
+
+    // ------------------------------------------------------------------ edits from the browser
+
+    /// <summary>Stores drafts sent by the browser. A draft equal to Google's copy is dropped.</summary>
+    public async Task<List<ContactRow>> SaveDraftsAsync(string account, IEnumerable<(string Id, ContactData Draft)> drafts, CancellationToken ct = default)
+    {
+        var rows = new List<ContactRow>();
+        foreach (var (id, draft) in drafts)
+        {
+            var row = await store.GetContactAsync(account, id, ct) ?? throw new KeyNotFoundException(id);
+            row.Draft = draft;
+            row.Tidy();
+            rows.Add(row);
+        }
+        await store.SaveContactsAsync(account, rows, ct);
+        return rows;
+    }
+
+    public async Task<ContactRow?> ResolveAsync(string account, string id, string? field, string pick, CancellationToken ct = default)
+    {
+        var row = await store.GetContactAsync(account, id, ct) ?? throw new KeyNotFoundException(id);
+        if (field is null)
+        {
+            if (row.GoneAt is null) throw new InvalidOperationException("This contact wasn't deleted in Google.");
+            if (pick == "drop") { await store.DeleteContactsAsync(account, [id], ct); return null; }
+            if (pick != "recreate") throw new ArgumentException("Pick 'recreate' or 'drop'.", nameof(pick));
+            row.GoneAt = null; row.Recreate = true; row.Draft ??= row.Base.Clone();
+        }
+        else ContactMerge.Resolve(row, field, pick);
+        await store.SaveContactsAsync(account, [row], ct);
+        return row;
+    }
+
+    public async Task DiscardAllAsync(string account, CancellationToken ct = default)
+    {
+        var rows = (await store.ListContactsAsync(account, ct)).Where(r => r.Draft is not null || r.Recreate).ToList();
+        // A contact you were going to recreate no longer exists in Google, so discarding it removes it.
+        // So does one Google deleted while you had edits. A conflict without your edits is just Google's value.
+        await store.DeleteContactsAsync(account, rows.Where(r => r.Recreate || r.GoneAt is not null).Select(r => r.Id), ct);
+        var keep = rows.Where(r => !r.Recreate && r.GoneAt is null).ToList();
+        foreach (var r in keep)
+        {
+            foreach (var f in r.Conflicts.Keys.ToList()) ContactMerge.Resolve(r, f, "theirs");
+            r.Draft = null;
+        }
+        await store.SaveContactsAsync(account, keep, ct);
+        var groups = await store.ListGroupsAsync(account, ct);
+        await store.DeleteGroupsAsync(account, groups.Where(g => g.Created).Select(g => g.Id), ct);
+        var renamed = groups.Where(g => !g.Created && g.Name != g.BaseName).ToList();
+        foreach (var g in renamed) g.Name = g.BaseName;
+        await store.SaveGroupsAsync(account, renamed, ct);
+    }
+
+    public static string DisplayName(ContactData d) => string.Join(' ', new[] { d.Given, d.Family }.Where(s => s.Length > 0)) is { Length: > 0 } n ? n : "No name";
+}

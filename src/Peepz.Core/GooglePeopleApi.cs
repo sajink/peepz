@@ -1,0 +1,101 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+
+namespace Peepz.Core;
+
+/// <summary>
+/// The People API over plain HTTP (https://developers.google.com/people/api/rest). Writes go one at a
+/// time, as Google asks for mutations from one user. 429 and 5xx are retried with backoff.
+/// </summary>
+public sealed class GooglePeopleApi(HttpClient http, Func<CancellationToken, Task<string>> accessToken) : IPeopleApi
+{
+    private const string Root = "https://people.googleapis.com/v1/";
+
+    public async Task<ConnectionsPage> ListConnectionsAsync(string? syncToken, CancellationToken ct = default)
+    {
+        var people = new List<JsonObject>();
+        string? pageToken = null, nextSync = null;
+        do
+        {
+            var url = $"people/me/connections?personFields={PersonMapper.PersonFields}&pageSize=1000&requestSyncToken=true"
+                      + (syncToken is null ? "" : "&syncToken=" + Uri.EscapeDataString(syncToken))
+                      + (pageToken is null ? "" : "&pageToken=" + Uri.EscapeDataString(pageToken));
+            var page = await Send(HttpMethod.Get, url, null, ct);
+            people.AddRange((page["connections"] as JsonArray ?? []).OfType<JsonObject>().Select(p => (JsonObject)p.DeepClone()));
+            pageToken = (string?)page["nextPageToken"];
+            nextSync = (string?)page["nextSyncToken"] ?? nextSync;
+        } while (pageToken is not null);
+        return new ConnectionsPage(people, nextSync);
+    }
+
+    public async Task<List<GoogleGroup>> ListGroupsAsync(CancellationToken ct = default)
+    {
+        var list = new List<GoogleGroup>();
+        string? pageToken = null;
+        do
+        {
+            var page = await Send(HttpMethod.Get, "contactGroups?pageSize=1000&groupFields=name,groupType"
+                + (pageToken is null ? "" : "&pageToken=" + Uri.EscapeDataString(pageToken)), null, ct);
+            list.AddRange((page["contactGroups"] as JsonArray ?? []).OfType<JsonObject>()
+                .Where(g => (string?)g["groupType"] == "USER_CONTACT_GROUP")
+                .Select(ToGroup));
+            pageToken = (string?)page["nextPageToken"];
+        } while (pageToken is not null);
+        return list;
+    }
+
+    public Task<JsonObject> GetPersonAsync(string resourceName, CancellationToken ct = default) =>
+        Send(HttpMethod.Get, $"{resourceName}?personFields={PersonMapper.PersonFields}", null, ct);
+
+    public Task<JsonObject> UpdatePersonAsync(string resourceName, JsonObject person, string updatePersonFields, CancellationToken ct = default) =>
+        Send(HttpMethod.Patch, $"{resourceName}:updateContact?updatePersonFields={updatePersonFields}&personFields={PersonMapper.PersonFields}", person, ct);
+
+    public Task<JsonObject> CreatePersonAsync(JsonObject person, CancellationToken ct = default) =>
+        Send(HttpMethod.Post, $"people:createContact?personFields={PersonMapper.PersonFields}", person, ct);
+
+    public async Task<GoogleGroup> CreateGroupAsync(string name, CancellationToken ct = default) =>
+        ToGroup(await Send(HttpMethod.Post, "contactGroups", new JsonObject { ["contactGroup"] = new JsonObject { ["name"] = name } }, ct));
+
+    public async Task<GoogleGroup> RenameGroupAsync(string resourceName, string etag, string name, CancellationToken ct = default) =>
+        ToGroup(await Send(HttpMethod.Put, resourceName, new JsonObject
+        {
+            ["contactGroup"] = new JsonObject { ["name"] = name, ["etag"] = etag },
+            ["updateGroupFields"] = "name",
+        }, ct));
+
+    private static GoogleGroup ToGroup(JsonObject g) => new((string)g["resourceName"]!, (string?)g["name"] ?? "", (string?)g["etag"] ?? "");
+
+    private async Task<JsonObject> Send(HttpMethod method, string url, JsonObject? body, CancellationToken ct)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            using var req = new HttpRequestMessage(method, Root + url);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await accessToken(ct));
+            if (body is not null) req.Content = JsonContent.Create(body);
+            using var res = await http.SendAsync(req, ct);
+            var text = await res.Content.ReadAsStringAsync(ct);
+            if (res.IsSuccessStatusCode)
+                return text.Length == 0 ? [] : JsonNode.Parse(text) as JsonObject ?? [];
+
+            var retry = res.StatusCode == HttpStatusCode.TooManyRequests || (int)res.StatusCode >= 500;
+            if (retry && attempt < 4)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)) + TimeSpan.FromMilliseconds(Random.Shared.Next(250)), ct);
+                continue;
+            }
+            if (res.StatusCode == HttpStatusCode.BadRequest && text.Contains("EXPIRED_SYNC_TOKEN", StringComparison.Ordinal))
+                throw new SyncTokenExpiredException();
+            if (res.StatusCode == HttpStatusCode.BadRequest && text.Contains("etag", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("FAILED_PRECONDITION", StringComparison.Ordinal))
+                throw new EtagMismatchException();
+            if (res.StatusCode == HttpStatusCode.Unauthorized)
+                throw new GoogleReauthException("Google no longer accepts peepz's access. Sign in with Google again.");
+            string message;
+            try { message = (JsonNode.Parse(text) as JsonObject)?["error"]?["message"]?.GetValue<string>() ?? text; }
+            catch (System.Text.Json.JsonException) { message = text; }
+            throw new HttpRequestException($"Google People API {(int)res.StatusCode}: {message}", null, res.StatusCode);
+        }
+    }
+}

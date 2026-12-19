@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>peepz</title>
+  <meta name="theme-color" content="#E6EAF0">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:ital,wdth,wght@0,75..100,400..700;1,100,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="app.css">
+  <script src="vendor/vue.global.prod.js"></script>
+</head>
+<body class="bg-paper font-sans text-ink antialiased">
+<div id="drag-ghost"></div>
+
+<div id="app" v-cloak class="flex h-dvh flex-col">
+  <div v-if="ui.auth!=='in'" class="fixed inset-0 z-[60] grid place-items-center bg-paper px-6">
+    <div v-if="ui.auth==='loading'" class="text-[14px] text-ink-3">Opening your contacts…</div>
+    <div v-else class="w-full max-w-[380px]">
+      <div class="text-[44px] font-bold leading-none tracking-[-0.04em]" style="font-stretch: 80%">peepz</div>
+      <p class="mt-3 text-[15px] leading-relaxed text-ink-2">Group and tidy your Google contacts here, then push the changes back to Google in one go.</p>
+      <p v-if="ui.authNote" class="mt-4 border-l-[3px] border-alert pl-3 text-[14px] text-ink">{{ ui.authNote }}</p>
+      <a href="/signin" class="btn-ink mt-6 px-4 py-2 text-[15px]">Sign in with Google</a>
+    </div>
+  </div>
+  <div class="flex min-h-0 flex-1">
+
+    <!-- ============ SIDEBAR ============ -->
+    <aside class="hidden w-[236px] flex-none flex-col overflow-y-auto px-3 pt-5 pb-4 md:flex">
+      <div class="mb-6 px-2.5">
+        <div class="text-[26px] font-bold leading-none tracking-[-0.04em]" style="font-stretch: 80%">peepz</div>
+        <div class="mt-1 truncate text-[12.5px] text-ink-3" :title="me?.email">{{ me?.email || 'Your workspace contacts' }}</div>
+      </div>
+
+      <nav class="space-y-px">
+        <button class="nav-item" :class="{on: ui.view==='all'}" @click="go('all')">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="6" cy="5.5" r="2.5"/><path d="M1.5 13.5c.6-2.4 2.3-3.5 4.5-3.5s3.9 1.1 4.5 3.5"/><path d="M11 3a2.5 2.5 0 0 1 0 5M12.5 10.3c1 .5 1.7 1.6 2 3.2"/></svg>
+          <span class="flex-1 text-left">All contacts</span><span class="text-[12.5px] text-ink-3">{{ counts.all }}</span>
+        </button>
+        <button class="nav-item" :class="{on: ui.view==='unsorted'}" @click="go('unsorted')">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="11" rx="2" stroke-dasharray="2.5 2"/></svg>
+          <span class="flex-1 text-left">Not in any group</span><span class="text-[12.5px] text-ink-3">{{ counts.unsorted }}</span>
+        </button>
+        <button v-if="counts.fresh" class="nav-item" :class="{on: ui.view==='fresh'}" @click="go('fresh')">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2v8m0 0-3-3m3 3 3-3M3 13.5h10"/></svg>
+          <span class="flex-1 text-left">New from Google</span><span class="rounded-full bg-ink px-1.5 text-[11.5px] font-medium text-white">{{ counts.fresh }}</span>
+        </button>
+      </nav>
+
+      <div class="mt-6 mb-1.5 flex items-center justify-between px-2.5">
+        <h2 class="text-[12.5px] font-medium text-ink-2">Groups</h2>
+        <button class="rounded px-1 text-[12.5px] text-ink-3 hover:text-ink" @click="ui.newGroup=true; $nextTick(()=>$refs.ng.focus())" title="New group">+ New</button>
+      </div>
+      <nav class="space-y-px">
+        <div v-for="g in groups" :key="g.id" class="group/g relative">
+        <button class="nav-item"
+                :class="{on: ui.view===g.id, 'ring-2 ring-ink ring-inset bg-white': ui.dragOver===g.id || ui.target===g.id}"
+                @click="go(g.id)" @dblclick="ui.renaming=g.id"
+                @dragover.prevent="ui.dragOver=g.id" @dragleave="ui.dragOver=null" @drop.prevent="drop(g.id)">
+          <span class="dot" :style="{background:`oklch(0.68 0.12 ${g.hue})`}"></span>
+          <input v-if="ui.renaming===g.id" :value="g.name" class="field -my-1 flex-1 py-0.5 text-[14px]" @blur="renameGroup(g,$event.target.value)" @keydown.enter="$event.target.blur()" @click.stop
+                 :ref="el => el && el.focus()">
+          <span v-else class="flex-1 truncate text-left" :class="{hl: g.created || g.name!==g.baseName}">{{ g.name }}</span>
+          <span class="text-[12.5px] text-ink-3" :class="{'group-hover/g:invisible': ui.target!==g.id}">{{ counts[g.id] }}</span>
+        </button>
+        <button v-if="ui.target!==g.id && ui.renaming!==g.id" @click="openTarget(g.id)" :aria-label="'Add people to '+g.name"
+                class="absolute top-1/2 right-1.5 hidden -translate-y-1/2 items-center gap-1 rounded-[4px] bg-ink px-1.5 py-0.5 text-[11.5px] font-medium text-white group-hover/g:flex focus-visible:flex">Add people</button>
+        </div>
+        <form v-if="ui.newGroup" class="px-1.5 py-1" @submit.prevent="createGroup">
+          <input ref="ng" v-model="ui.newGroupName" @blur="createGroup" placeholder="Group name"
+                 class="w-full rounded-[5px] border border-ink-2 bg-white px-2 py-1.5 text-[14px] focus:outline-none">
+          <p class="mt-1 px-0.5 text-[12px] text-ink-3" v-if="ui.selected.length">Adds the {{ ui.selected.length }} selected</p>
+        </form>
+      </nav>
+      <p class="mt-2 px-2.5 text-[12px] leading-snug text-ink-3">Hover a group and choose Add people, or drag contacts onto it. Double-click to rename.</p>
+
+      <h2 class="mt-6 mb-1.5 px-2.5 text-[12.5px] font-medium text-ink-2">Tidy up</h2>
+      <nav class="space-y-px">
+        <button class="nav-item" :class="{on: ui.view==='incomplete'}" @click="go('incomplete')">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4.5h10M3 8h6M3 11.5h3"/></svg>
+          <span class="flex-1 text-left">No email or phone</span><span class="text-[12.5px] text-ink-3">{{ counts.incomplete }}</span>
+        </button>
+        <button v-if="counts.conflicts" class="nav-item" :class="{on: ui.view==='conflicts'}" @click="go('conflicts')">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" class="text-alert"><path d="M8 2.5 14 13H2z"/><path d="M8 6.5v3M8 11.3v.2"/></svg>
+          <span class="flex-1 text-left">Conflicts</span><span class="rounded-full bg-alert px-1.5 text-[11.5px] font-medium text-white">{{ counts.conflicts }}</span>
+        </button>
+      </nav>
+      <div class="flex-1"></div>
+      <a href="/signout" class="mt-6 px-2.5 text-[12.5px] text-ink-3 hover:text-ink">Sign out</a>
+    </aside>
+
+    <!-- ============ MAIN SHEET ============ -->
+    <main class="my-0 flex min-w-0 flex-1 overflow-hidden bg-sheet md:my-3 md:mr-3 md:rounded-[10px] md:shadow-[0_0_0_1px_var(--color-rule)]">
+
+      <!-- ---------- list ---------- -->
+      <section class="relative flex min-w-0 flex-1 flex-col" :class="{'max-lg:hidden': open && !ui.target}">
+        <header class="flex flex-wrap items-center gap-3 border-b border-rule px-5 pt-4 pb-3">
+          <div class="min-w-0 flex-1">
+            <select class="mb-1 rounded border border-rule bg-white px-2 py-1 text-[13px] md:hidden" :value="ui.view" @change="go($event.target.value)">
+              <option value="all">All contacts</option><option value="unsorted">Not in any group</option>
+              <option v-for="g in groups" :value="g.id">{{ g.name }}</option>
+              <option value="incomplete">No email or phone</option><option v-if="counts.conflicts" value="conflicts">Conflicts</option>
+            </select>
+            <h1 class="truncate text-[22px] font-semibold leading-tight tracking-[-0.015em]">{{ viewTitle }}</h1>
+          </div>
+          <button v-if="isGroup(ui.view) && !ui.target" class="btn-line" @click="openTarget(ui.view)">Add people</button>
+          <label class="relative w-full sm:w-[300px]">
+            <svg class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-3" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+            <input id="search" v-model="ui.query" @keydown="searchKey" type="search" placeholder="Search name, company, email, phone"
+                   class="w-full rounded-[6px] border border-rule bg-paper/50 py-[7px] pr-8 pl-8 text-[14px] placeholder:text-ink-3 focus:border-ink-2 focus:bg-white focus:outline-none">
+            <kbd class="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded border border-rule px-1.5 text-[11px] text-ink-3">/</kbd>
+          </label>
+        </header>
+
+        <!-- contact list -->
+        <template v-if="true">
+          <div v-if="ui.target" class="flex items-center gap-2 border-b border-rule bg-paper/60 px-5 py-2 text-[13.5px] lg:hidden">
+            <span class="dot" :style="{background:`oklch(0.68 0.12 ${groupById(ui.target).hue})`}"></span>
+            <span class="flex-1">Adding to <b class="font-semibold">{{ groupById(ui.target).name }}</b> · {{ members.length }}</span>
+            <button class="btn-ink" @click="closeTarget">Done</button>
+          </div>
+          <div class="row-grid items-center border-b border-rule py-2 pr-8 pl-3 text-[12.5px] text-ink-3">
+            <label class="grid place-items-center"><input type="checkbox" class="accent-ink" :checked="allSel" @change="toggleAll" aria-label="Select all"></label>
+            <span class="px-2">Name</span><span class="px-2">Company</span><span class="col-email px-2">Email</span><span class="px-2">{{ ui.target ? 'Add' : 'Groups' }}</span>
+          </div>
+          <div class="relative min-h-0 flex-1">
+          <!-- Only the rows on screen are rendered; the padding stands in for the rest. -->
+          <div v-if="visible.length && win.scrolled" class="pointer-events-none absolute inset-x-0 top-0 z-[1] flex h-[28px] items-center border-b border-rule/70 bg-sheet/95 pr-8 pl-[52px] text-[13px] font-semibold text-ink-2 backdrop-blur-sm" aria-hidden="true">{{ ui.letter }}</div>
+          <div ref="listEl" class="absolute inset-0 overflow-y-auto [scrollbar-width:none]" @scroll.passive="onListScroll">
+           <div role="list" :aria-label="viewTitle" :style="{paddingTop: win.top+'px', paddingBottom: win.bottom+'px'}">
+           <template v-for="{ key, h, c } in win.items" :key="key">
+            <div v-if="h" class="flex h-[28px] items-center border-b border-rule/70 bg-sheet pr-8 pl-[52px] text-[13px] font-semibold text-ink-2" aria-hidden="true">{{ h }}</div>
+            <div v-else :data-row="c.id" role="listitem"
+                 draggable="true" @dragstart="dragStart(c,$event)" @click="rowClick(c,$event)"
+                 class="row-grid group relative h-[46px] cursor-default items-center border-b border-rule/50 pr-8 pl-3 text-[14px]"
+                 :class="[ui.openId===c.id ? 'bg-pick' : isSel(c.id) ? 'bg-pick/50' : 'hover:bg-paper/50']">
+              <span v-if="held(c)" class="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-r bg-alert" title="Conflicts with Google"></span>
+              <span v-else-if="rowDirty(c)" class="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-r bg-hl" title="Has changes not pushed yet"></span>
+              <label class="grid place-items-center" @click.stop><input type="checkbox" class="accent-ink" :checked="isSel(c.id)" @change="toggle(c.id)" :aria-label="'Select '+fullName(c.draft)"></label>
+              <div class="flex min-w-0 items-center gap-2.5 px-2">
+                <img v-if="c.photo" :src="c.photo" alt="" loading="lazy" referrerpolicy="no-referrer" class="size-7 flex-none rounded-full object-cover">
+                <span v-else class="grid size-7 flex-none place-items-center rounded-full text-[11.5px] font-semibold"
+                      :style="c.draft.groups[0] ? {background:`oklch(0.93 0.04 ${hue(c.draft.groups[0])})`, color:`oklch(0.38 0.08 ${hue(c.draft.groups[0])})`} : {background:'var(--color-paper)', color:'var(--color-ink-2)'}">{{ initials(c.draft) }}</span>
+                <span class="truncate font-medium"><span :class="{hl: dirty(c,'given')||dirty(c,'family')}">{{ fullName(c.draft) }}</span></span>
+                <span v-if="held(c)" class="flex-none rounded-full bg-alert/10 px-1.5 text-[11px] leading-[17px] font-medium text-alert">Conflict</span>
+                <span v-if="c.fresh" class="flex-none rounded-full border border-ink/70 px-1.5 text-[11px] font-medium leading-[17px]">New</span>
+              </div>
+              <span class="truncate px-2 text-ink-2"><span :class="{hl: dirty(c,'company')}">{{ c.draft.company }}</span></span>
+              <span class="col-email truncate px-2 text-ink-2">{{ c.draft.emails[0]?.value || '' }}<span v-if="!c.draft.emails.length" class="text-ink-3/70">—</span></span>
+              <span v-if="ui.target" class="flex items-center px-2">
+                <button v-if="!inTarget(c)" @click.stop="fileIn(c)" :aria-label="'Add '+fullName(c.draft)+' to '+groupById(ui.target).name"
+                        class="grid size-7 place-items-center rounded-full border transition-colors hover:border-ink hover:bg-ink hover:text-white"
+                        :class="ui.openId===c.id ? 'border-ink bg-ink text-white' : 'border-ink-3/40 text-ink-3 group-hover:border-ink/70 group-hover:text-ink'"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 8h10m0 0-4-4m4 4-4 4"/></svg></button>
+                <button v-else @click.stop="fileOut(c.id)" :aria-label="'Take '+fullName(c.draft)+' out of '+groupById(ui.target).name"
+                        :title="c.base.groups.includes(ui.target) ? 'Already in this group' : 'Added, not pushed yet. Click to take out.'"
+                        class="grid size-7 place-items-center rounded-full"
+                        :class="c.base.groups.includes(ui.target) ? 'text-ink-3' : 'bg-hl text-hl-ink'">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="m3 8.5 3 3 7-7"/></svg></button>
+              </span>
+              <span v-else class="flex items-center gap-1 px-2">
+                <span v-for="gid in c.draft.groups.slice(0,4)" class="dot" :title="groupById(gid)?.name"
+                      :style="{background:`oklch(0.68 0.12 ${hue(gid)})`, boxShadow: c.base.groups.includes(gid) ? 'none' : '0 0 0 2.5px var(--color-hl)'}"></span>
+              </span>
+            </div>
+           </template>
+           </div>
+            <div v-if="!visible.length" class="px-5 py-16 text-center">
+              <template v-if="!ui.imported">
+                <p class="text-[16px] font-medium">Bring your contacts in from Google</p>
+                <p class="mx-auto mt-1 max-w-[46ch] text-[14px] text-ink-2">peepz copies them once, then only checks Google again when you ask. Nothing changes in Google until you push.</p>
+                <button class="btn-ink mt-4" @click="pull" :disabled="ui.pulling">{{ ui.pulling ? 'Bringing them in…' : 'Bring in contacts' }}</button>
+              </template>
+              <template v-else-if="ui.query">
+                <p class="text-[16px] font-medium">Nothing matches “{{ ui.query }}”</p>
+                <p class="mt-1 text-[14px] text-ink-2">Search looks at names, companies, emails and phone numbers.</p>
+              </template>
+              <template v-else-if="ui.view==='unsorted'"><p class="text-[16px] font-medium">Everyone is in a group</p></template>
+              <template v-else-if="ui.view==='conflicts'">
+                <p class="text-[16px] font-medium">All conflicts are resolved</p>
+                <p class="mt-1 text-[14px] text-ink-2">Your choices are waiting in the push list.</p>
+                <div class="mt-4 flex justify-center gap-2">
+                  <button class="btn-line" @click="go('all')">Back to all contacts</button>
+                  <button v-if="pushCount" class="btn-ink" @click="ui.outbox=true">Review and push</button>
+                </div>
+              </template>
+              <template v-else-if="!isGroup(ui.view)"><p class="text-[16px] font-medium">No one here right now</p></template>
+              <template v-else>
+                <p class="text-[16px] font-medium">This group is empty</p>
+                <p class="mt-1 text-[14px] text-ink-2">Choose Add people to fill it from your contacts.</p>
+              </template>
+            </div>
+          </div>
+          <!-- A–Z rail: click or drag -->
+          <div v-if="sections.length > 1" ref="railEl" aria-hidden="true"
+               class="absolute top-1.5 right-1 bottom-1.5 z-[2] flex w-6 cursor-pointer touch-none flex-col items-center justify-center select-none"
+               @pointerdown="railDown" @pointermove="railMove" @pointerup="railUp" @pointercancel="railUp">
+            <span v-for="L in LETTERS" :key="L" class="grid max-h-[19px] w-full place-items-center" :style="{height: `calc(100% / ${LETTERS.length})`}">
+              <span class="grid size-[17px] place-items-center rounded-full text-[10.5px] leading-none font-semibold"
+                    :class="L===ui.letter ? 'bg-ink text-white' : present.has(L) ? 'text-ink-2 hover:text-ink' : 'text-ink-3/35'">{{ L }}</span>
+            </span>
+            <div v-if="ui.scrub" class="pointer-events-none absolute right-8 grid size-12 place-items-center rounded-[8px] bg-ink text-[24px] font-semibold text-white shadow-lg"
+                 :style="{top: ui.scrubY+'px'}">{{ ui.scrub }}</div>
+          </div>
+          </div>
+
+          <!-- bulk bar -->
+          <div v-if="ui.selected.length" class="absolute bottom-3 left-3 right-9 z-[3] flex flex-wrap items-center gap-1 rounded-[8px] bg-ink px-2 py-1.5 text-[13.5px] text-white shadow-[0_6px_20px_-6px_rgb(26_34_50/.5)]">
+            <span class="px-2 font-medium">{{ ui.selected.length }} selected</span>
+            <span class="mx-1 h-4 w-px bg-white/20"></span>
+            <div class="relative">
+              <button class="rounded px-2.5 py-1 hover:bg-white/10" @click="ui.groupMenu=!ui.groupMenu; ui.companyPrompt=false" aria-haspopup="menu">Add to group</button>
+              <div v-if="ui.groupMenu" role="menu" class="absolute bottom-full left-0 mb-2 w-56 rounded-[8px] border border-rule bg-white p-1 text-ink shadow-[0_8px_24px_-8px_rgb(26_34_50/.35)]">
+                <button v-for="g in groups" role="menuitem" class="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left hover:bg-paper" @click="addToGroup(ui.selected, g.id)">
+                  <span class="dot" :style="{background:`oklch(0.68 0.12 ${g.hue})`}"></span>{{ g.name }}</button>
+                <button class="mt-1 w-full rounded border-t border-rule px-2.5 py-1.5 text-left text-ink-2 hover:bg-paper" @click="ui.groupMenu=false; ui.newGroup=true; $nextTick(()=>$refs.ng?.focus())">New group…</button>
+              </div>
+            </div>
+            <button v-if="isGroup(ui.view)" class="rounded px-2.5 py-1 hover:bg-white/10" @click="removeFromGroup(ui.selected, ui.view)">Remove from {{ viewTitle }}</button>
+            <button v-if="!ui.companyPrompt" class="rounded px-2.5 py-1 hover:bg-white/10" @click="ui.companyPrompt=true; ui.groupMenu=false">Set company</button>
+            <form v-else class="flex items-center gap-1" @submit.prevent="setCompany">
+              <input v-model="ui.companyValue" placeholder="Company name" class="w-44 rounded bg-white/10 px-2 py-1 placeholder:text-white/50 focus:bg-white/20 focus:outline-none" :ref="el=>el&&el.focus()">
+              <button class="rounded bg-white px-2.5 py-1 font-medium text-ink">Apply</button>
+            </form>
+            <span class="flex-1"></span>
+            <button class="rounded px-2.5 py-1 text-white/70 hover:bg-white/10 hover:text-white" @click="clearSel">Clear</button>
+          </div>
+        </template>
+      </section>
+
+      <!-- ---------- detail editor ---------- -->
+      <!-- ---------- adding mode panel ---------- -->
+      <section v-if="ui.target" aria-labelledby="fill-title"
+               class="hidden w-[380px] flex-none flex-col border-l border-rule bg-paper/35 lg:flex">
+        <header class="border-b border-rule px-6 pt-5 pb-4">
+          <div class="flex items-center gap-2 text-[12.5px] text-ink-3">
+            <span class="dot" :style="{background:`oklch(0.68 0.12 ${groupById(ui.target).hue})`}"></span>Adding people to</div>
+          <h2 id="fill-title" class="mt-1 text-[24px] leading-tight font-semibold tracking-[-0.02em]">{{ groupById(ui.target).name }}</h2>
+          <p class="mt-1 text-[13.5px] text-ink-2">{{ members.length }} {{ members.length===1 ? 'person' : 'people' }}<template v-if="ui.filed.length">, {{ ui.filed.length }} added just now</template></p>
+          <p class="mt-3 max-w-[40ch] text-[13px] leading-snug text-ink-3">
+            Click <span class="inline-grid size-5 place-items-center rounded-full border border-ink/50 align-[-5px] text-ink"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 8h10m0 0-4-4m4 4-4 4"/></svg></span>
+            beside anyone in the list. Or use <kbd class="rounded border border-rule bg-white px-1">↑</kbd> <kbd class="rounded border border-rule bg-white px-1">↓</kbd> to move,
+            <kbd class="rounded border border-rule bg-white px-1">→</kbd> to add, <kbd class="rounded border border-rule bg-white px-1">←</kbd> to take out.
+            <kbd class="rounded border border-rule bg-white px-1">/</kbd> finds someone, <kbd class="rounded border border-rule bg-white px-1">L</kbd> switches label.</p>
+        </header>
+        <ul class="flex-1 overflow-y-auto px-3 py-2">
+          <li v-for="c in members" :key="c.id" class="group/m flex items-center gap-2.5 rounded-[6px] px-3 py-1.5 hover:bg-white">
+            <img v-if="c.photo" :src="c.photo" alt="" loading="lazy" referrerpolicy="no-referrer" class="size-6 flex-none rounded-full object-cover">
+            <span v-else class="grid size-6 flex-none place-items-center rounded-full bg-white text-[10px] font-semibold text-ink-2">{{ initials(c.draft) }}</span>
+            <span class="min-w-0 flex-1 truncate text-[14px]">
+              <span :class="{'hl hl-new': !c.base.groups.includes(ui.target)}">{{ fullName(c.draft) }}</span>
+              <span class="ml-1.5 text-[12.5px] text-ink-3">{{ c.draft.company }}</span>
+            </span>
+            <button class="rounded px-1 text-ink-3 opacity-0 group-hover/m:opacity-100 focus:opacity-100 hover:text-alert" @click="fileOut(c.id)" :aria-label="'Take '+fullName(c.draft)+' out'">✕</button>
+          </li>
+          <li v-if="!members.length" class="px-3 py-10 text-center text-[14px] text-ink-2">No one here yet. Add people from the list.</li>
+        </ul>
+        <footer class="flex items-center gap-3 border-t border-rule px-6 py-3">
+          <label class="flex items-center gap-2 text-[13px] text-ink-2">
+            <input type="checkbox" v-model="ui.hideMembers" class="accent-ink"> Hide people already in it</label>
+          <span class="flex-1"></span>
+          <button class="btn-ink" @click="closeTarget">Done</button>
+        </footer>
+      </section>
+
+      <section v-else-if="open" :key="open.id"
+               class="flex w-full flex-none flex-col border-l border-rule lg:w-[420px]">
+        <header class="flex items-center gap-2 px-6 pt-4">
+          <button class="btn-quiet -ml-2 lg:hidden" @click="ui.openId=null">‹ Back</button>
+          <span class="flex-1"></span>
+          <button v-if="rowDirty(open)" class="btn-quiet" @click="undoContact(open)">Undo all edits</button>
+          <button class="btn-quiet max-lg:hidden" @click="ui.openId=null" aria-label="Close">✕</button>
+        </header>
+        <div class="flex-1 overflow-y-auto px-6 pb-8">
+          <div class="flex items-start gap-4">
+            <div class="flex-none pt-1">
+              <img v-if="open.photo" :src="open.photo" alt="" referrerpolicy="no-referrer" class="size-[76px] rounded-full object-cover">
+              <span v-else class="grid size-[76px] place-items-center rounded-full text-[24px] font-semibold"
+                    :style="open.draft.groups[0] ? {background:`oklch(0.93 0.04 ${hue(open.draft.groups[0])})`, color:`oklch(0.38 0.08 ${hue(open.draft.groups[0])})`} : {background:'var(--color-paper)', color:'var(--color-ink-2)'}">{{ initials(open.draft) }}</span>
+            </div>
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap gap-x-1.5 [&>input]:min-w-[3ch] [&>input]:max-w-full [&>input]:[field-sizing:content]">
+                <input v-model="open.draft.given" placeholder="First name" aria-label="First name"
+                       class="field mx-0 w-auto text-[26px] font-semibold tracking-[-0.02em] first:-ml-2" :class="{'is-dirty': dirty(open,'given')}">
+                <input v-model="open.draft.family" placeholder="Last name" aria-label="Last name"
+                       class="field mx-0 w-auto text-[26px] font-semibold tracking-[-0.02em] first:-ml-2" :class="{'is-dirty': dirty(open,'family')}">
+              </div>
+              <div class="mt-0.5 grid gap-y-0 text-[14.5px] text-ink-2">
+                <input v-model="open.draft.title" placeholder="Job title" aria-label="Job title" class="field" :class="{'is-dirty': dirty(open,'title')}">
+                <input v-model="open.draft.company" placeholder="Company" aria-label="Company" class="field" :class="{'is-dirty': dirty(open,'company')}">
+              </div>
+            </div>
+          </div>
+          <p v-for="f in ['given','family','title','company'].filter(f=>dirty(open,f) && !open.conflicts?.[f])" :key="f" class="mt-1 text-[12.5px] text-ink-3">
+            {{ LABEL[f] }} in Google: <s>{{ open.base[f] || 'empty' }}</s>
+            <button class="ml-1 text-ink-2 underline decoration-rule underline-offset-2 hover:text-ink" @click="undoField(open,f)">Undo</button>
+          </p>
+
+          <!-- conflicts with Google -->
+          <div v-if="held(open)" class="mt-5 overflow-hidden rounded-[8px] border border-rule border-l-[3px] border-l-alert bg-paper/30">
+            <p class="px-3 pt-2.5 pb-2 text-[13.5px] font-medium text-alert">Google changed this contact too. Choose which version to keep.</p>
+            <div v-if="open.goneAt" class="border-t border-rule/70 px-3 py-2.5">
+              <p class="mb-2 text-[13.5px] text-ink-2">Deleted in Google {{ ago(open.goneAt) }}. You have edits here that were never pushed.</p>
+              <div class="grid grid-cols-2 gap-2">
+                <button class="choice" @click="resolveGone(open,'drop')"><span class="choice-k">Google’s</span><span>Let it go</span><span class="text-[12.5px] text-ink-3">Deletes it here too, with your edits</span></button>
+                <button class="choice" @click="resolveGone(open,'recreate')"><span class="choice-k">Yours</span><span><span class="hl">Recreate in Google</span></span><span class="text-[12.5px] text-ink-3">With your edits, on the next push</span></button>
+              </div>
+            </div>
+            <div v-for="r in conflictRows(open)" :key="r.f" class="border-t border-rule/70 px-3 py-2.5">
+              <div class="mb-1.5 flex flex-wrap items-baseline gap-x-2 text-[12.5px] text-ink-3">
+                <span class="font-medium text-ink-2">{{ r.label }}</span><span>was <s>{{ r.was }}</s></span>
+                <span class="flex-1"></span><span>Google changed it {{ ago(r.at) }}</span>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <button class="choice" @click="resolveField(open,r.f,'theirs')" :aria-label="'Use Google’s '+r.label.toLowerCase()+': '+r.theirs">
+                  <span class="choice-k">Google’s</span><span class="break-words">{{ r.theirs }}</span></button>
+                <button class="choice" @click="resolveField(open,r.f,'mine')" :aria-label="'Keep your '+r.label.toLowerCase()+': '+r.mine">
+                  <span class="choice-k">Yours</span><span class="break-words"><span class="hl">{{ r.mine }}</span></span></button>
+              </div>
+            </div>
+            <p v-if="open.merged?.length" class="border-t border-rule/70 px-3 py-2 text-[12.5px] text-ink-3">Also changed in Google and merged without asking: {{ open.merged.map(f=>LABEL[f].toLowerCase()).join(', ') }}.</p>
+          </div>
+
+          <!-- groups -->
+          <div class="mt-6">
+            <div class="mb-2 flex items-baseline justify-between"><h3 class="text-[12.5px] text-ink-3">Groups</h3>
+              <button v-if="dirty(open,'groups')" class="text-[12.5px] text-ink-2 underline decoration-rule underline-offset-2" @click="undoField(open,'groups')">Undo</button></div>
+            <div class="flex flex-wrap gap-1.5">
+              <button v-for="g in groups" :key="g.id" @click="toggleGroup(open,g.id)" :aria-pressed="open.draft.groups.includes(g.id)"
+                      class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-[3px] text-[13px]"
+                      :class="open.draft.groups.includes(g.id) ? 'border-ink/80 bg-white text-ink' : 'border-dashed border-rule text-ink-3 hover:border-ink-3 hover:text-ink-2'">
+                <span class="dot" :style="{background: open.draft.groups.includes(g.id) ? `oklch(0.68 0.12 ${g.hue})` : 'var(--color-rule)'}"></span>
+                <span :class="{hl: open.draft.groups.includes(g.id) !== open.base.groups.includes(g.id)}"
+                      :style="!open.draft.groups.includes(g.id) && open.base.groups.includes(g.id) ? 'text-decoration: line-through' : ''">{{ g.name }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- fields -->
+          <div class="mt-6 grid grid-cols-[84px_1fr] gap-x-3 gap-y-1 text-[14.5px]">
+            <template v-for="f in ['emails','phones']" :key="f">
+              <div class="lbl">{{ LABEL[f] }}</div>
+              <div>
+                <div v-for="(item,i) in open.draft[f]" :key="i" class="group/item flex items-center gap-1">
+                  <input v-model="item.value" :type="f==='emails'?'email':'tel'" :aria-label="LABEL[f]"
+                         :data-last="i===open.draft[f].length-1 ? f : null"
+                         class="field flex-1" :class="{'is-dirty': !open.base[f].some(b=>b.value===item.value)}">
+                  <select v-model="item.type" class="rounded px-1 py-1 text-[12.5px] text-ink-3 hover:bg-paper focus:outline-none" :aria-label="LABEL[f]+' type'">
+                    <option>work</option><option>home</option><option v-if="f==='phones'">mobile</option><option>other</option>
+                  </select>
+                  <button class="rounded px-1.5 text-ink-3 opacity-0 group-hover/item:opacity-100 focus:opacity-100 hover:text-alert" @click="removeItem(open,f,i)" :aria-label="'Remove '+LABEL[f]">✕</button>
+                </div>
+                <p v-if="dirty(open,f) && open.base[f].length" class="text-[12.5px] text-ink-3">In Google: <s>{{ fmt(f, open.base[f]) }}</s>
+                  <button class="ml-1 text-ink-2 underline decoration-rule underline-offset-2" @click="undoField(open,f)">Undo</button></p>
+                <button class="mt-0.5 py-1 text-[13px] text-ink-3 hover:text-ink" @click="addItem(open,f)">+ Add {{ f==='emails' ? 'email' : 'phone' }}</button>
+              </div>
+            </template>
+            <div class="lbl">Birthday</div>
+            <input v-model="open.draft.birthday" :type="!open.draft.birthday || /^\d{4}-/.test(open.draft.birthday) ? 'date' : 'text'" aria-label="Birthday" class="field" :class="{'is-dirty': dirty(open,'birthday'), 'text-ink-3': !open.draft.birthday}">
+            <div class="lbl">Address</div>
+            <textarea v-model="open.draft.address" rows="2" aria-label="Address" placeholder="Add address" class="field resize-none placeholder:text-ink-3" :class="{'is-dirty': dirty(open,'address')}"></textarea>
+            <div class="lbl">Notes</div>
+            <textarea v-model="open.draft.notes" rows="3" aria-label="Notes" placeholder="Add a note" class="field resize-none placeholder:text-ink-3" :class="{'is-dirty': dirty(open,'notes')}"></textarea>
+          </div>
+
+          <p class="mt-8 border-t border-rule pt-3 text-[12.5px] leading-relaxed text-ink-3">
+            <template v-if="open.fresh">Arrived from Google on the last check.</template>
+            <template v-else-if="!rowDirty(open)">Matches Google as of the last check or push.</template>
+            <template v-if="rowDirty(open)"> Highlighted values are only here until you push.</template>
+          </p>
+        </div>
+      </section>
+
+      <section v-else class="hidden w-[420px] flex-none flex-col items-center justify-center border-l border-rule px-10 text-center lg:flex">
+        <p class="text-[15px] font-medium">Pick a contact to edit</p>
+        <p class="mt-1.5 text-[13.5px] leading-relaxed text-ink-3">
+          <kbd class="rounded border border-rule px-1">↑</kbd> <kbd class="rounded border border-rule px-1">↓</kbd> move,
+          <kbd class="rounded border border-rule px-1">x</kbd> selects,
+          shift-click selects a range.</p>
+        <p class="mt-3 text-[13.5px] leading-relaxed text-ink-3">Press <kbd class="rounded border border-rule px-1">L</kbd> to pick a label and add people to it from the keyboard.</p>
+      </section>
+    </main>
+  </div>
+
+  <!-- ============ SYNC STRIP ============ -->
+  <footer class="flex flex-none flex-wrap items-center gap-x-4 gap-y-2 border-t border-rule bg-paper px-4 py-2.5 text-[13.5px] md:border-t-0 md:pt-0 md:pb-3">
+    <div class="flex items-center gap-2 text-ink-2">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2v8m0 0-3-3m3 3 3-3M3 13.5h10"/></svg>
+      <span>{{ ui.lastPull ? 'Checked Google ' + ago(ui.lastPull) : 'Not checked Google yet' }}</span>
+      <button class="btn-quiet" @click="pull" :disabled="ui.pulling">
+        <svg v-if="ui.pulling" class="spin" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 2a6 6 0 1 0 6 6"/></svg>
+        {{ ui.pulling ? 'Checking…' : 'Check Google' }}</button>
+      <button v-if="me?.fake" class="btn-quiet text-ink-3" @click="simulate" title="Development only: the made-up Google changes a few contacts">Simulate edits in Google</button>
+    </div>
+    <span v-if="ui.saving" class="text-ink-3">Saving…</span>
+    <span v-else-if="ui.saveError" class="font-medium text-alert">{{ ui.saveError }}</span>
+    <span class="flex-1"></span>
+    <button v-if="conflictCount" class="flex items-center gap-1.5 rounded-[5px] px-2 py-1 font-medium text-alert hover:bg-alert/10" @click="openConflicts">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2.5 14 13H2z"/><path d="M8 6.5v3M8 11.3v.2"/></svg>
+      {{ conflictCount }} {{ conflictCount===1 ? 'conflict' : 'conflicts' }} to resolve</button>
+    <template v-if="changeCount">
+      <span class="flex items-center gap-2">
+        <span class="hl px-0.5 font-medium text-ink">{{ changeCount }} {{ changeCount===1 ? 'change' : 'changes' }}</span>
+        <span class="text-ink-2">not in Google yet</span>
+      </span>
+      <button class="btn-ink" @click="ui.outbox=true">Review and push</button>
+    </template>
+    <span v-else class="flex items-center gap-1.5 text-ink-2">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m3 8.5 3 3 7-7"/></svg>Google has all your changes</span>
+  </footer>
+
+  <!-- ============ OUTBOX DRAWER ============ -->
+  <div v-if="ui.outbox" class="fixed inset-0 z-30 bg-ink/25" @click="ui.outbox=false"></div>
+  <transition name="drawer">
+    <aside v-if="ui.outbox" role="dialog" aria-modal="true" aria-labelledby="ob-title"
+           class="fixed inset-y-0 right-0 z-40 flex w-full max-w-[520px] flex-col bg-sheet shadow-[-12px_0_40px_-16px_rgb(26_34_50/.4)]">
+      <header class="border-b border-rule px-6 pt-5 pb-4">
+        <div class="flex items-start gap-3">
+          <div class="flex-1">
+            <h2 id="ob-title" class="text-[21px] font-semibold tracking-[-0.015em]">Changes to push</h2>
+            <p class="mt-1 max-w-[52ch] text-[13.5px] leading-snug text-ink-2">These go to Google Contacts when you push. Anything in Google that isn’t listed here stays as it is.</p>
+          </div>
+          <button class="btn-quiet" @click="ui.outbox=false" aria-label="Close">✕</button>
+        </div>
+      </header>
+
+      <div class="flex-1 overflow-y-auto px-6 py-4">
+        <section v-if="ui.failed.length" class="mb-6 rounded-[8px] border border-rule border-l-[3px] border-l-alert px-3 py-2.5">
+          <h3 class="text-[14px] font-semibold text-alert">{{ ui.failed.length }} didn’t reach Google</h3>
+          <p v-for="f in ui.failed" :key="f.id" class="mt-1 text-[13.5px]"><span class="font-medium">{{ f.name }}</span> <span class="text-ink-2">{{ f.message }}</span></p>
+          <p class="mt-1.5 text-[12.5px] text-ink-3">They’re still in this list. Push again to retry.</p>
+        </section>
+        <section v-if="conflicted.length" id="conflicts" class="mb-7 scroll-mt-4">
+          <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h3 class="text-[16px] font-semibold text-alert">{{ conflictCount }} {{ conflictCount===1 ? 'conflict' : 'conflicts' }} with Google</h3>
+            <span class="flex-1"></span>
+            <button class="text-[12.5px] text-ink-2 underline decoration-rule underline-offset-2 hover:text-ink" @click="resolveAll('theirs')">Use all Google’s</button>
+            <button class="text-[12.5px] text-ink-2 underline decoration-rule underline-offset-2 hover:text-ink" @click="resolveAll('mine')">Keep all mine</button>
+          </div>
+          <p class="mt-1 mb-3 max-w-[54ch] text-[13px] leading-snug text-ink-2">These changed in Google after your last check, and you changed the same thing here. Choose one version for each. Until you do, these contacts stay out of the push.</p>
+          <article v-for="c in conflicted" :key="c.id" class="mb-3 overflow-hidden rounded-[8px] border border-rule border-l-[3px] border-l-alert bg-paper/30">
+            <button class="flex w-full items-baseline gap-2 px-3 pt-2.5 pb-2 text-left" @click="ui.openId=c.id; ui.outbox=false">
+              <span class="text-[15px] font-semibold hover:underline">{{ fullName(c.draft) }}</span>
+              <span class="text-[12.5px] text-ink-3">{{ c.draft.company }}</span>
+            </button>
+            <div v-if="c.goneAt" class="border-t border-rule/70 px-3 py-2.5">
+              <p class="mb-2 text-[13.5px] text-ink-2">Deleted in Google {{ ago(c.goneAt) }}. You have edits here that were never pushed.</p>
+              <div class="grid grid-cols-2 gap-2">
+                <button class="choice" @click="resolveGone(c,'drop')"><span class="choice-k">Google’s</span><span>Let it go</span><span class="text-[12.5px] text-ink-3">Deletes it here too, with your edits</span></button>
+                <button class="choice" @click="resolveGone(c,'recreate')"><span class="choice-k">Yours</span><span><span class="hl">Recreate in Google</span></span><span class="text-[12.5px] text-ink-3">With your edits, on the next push</span></button>
+              </div>
+            </div>
+            <div v-for="r in conflictRows(c)" :key="r.f" class="border-t border-rule/70 px-3 py-2.5">
+              <div class="mb-1.5 flex flex-wrap items-baseline gap-x-2 text-[12.5px] text-ink-3">
+                <span class="font-medium text-ink-2">{{ r.label }}</span><span>was <s>{{ r.was }}</s></span>
+                <span class="flex-1"></span><span>Google changed it {{ ago(r.at) }}</span>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <button class="choice" @click="resolveField(c,r.f,'theirs')" :aria-label="'Use Google’s '+r.label.toLowerCase()+': '+r.theirs">
+                  <span class="choice-k">Google’s</span><span class="break-words">{{ r.theirs }}</span></button>
+                <button class="choice" @click="resolveField(c,r.f,'mine')" :aria-label="'Keep your '+r.label.toLowerCase()+': '+r.mine">
+                  <span class="choice-k">Yours</span><span class="break-words"><span class="hl">{{ r.mine }}</span></span></button>
+              </div>
+            </div>
+            <p v-if="c.merged?.length" class="border-t border-rule/70 px-3 py-2 text-[12.5px] text-ink-3">Also changed in Google and merged without asking: {{ c.merged.map(f=>LABEL[f].toLowerCase()).join(', ') }}.</p>
+          </article>
+        </section>
+
+        <div v-if="groupChanges.length" class="mb-5">
+          <h3 class="mb-1.5 text-[12.5px] text-ink-3">Groups</h3>
+          <div v-for="g in groupChanges" :key="g.id" class="flex items-center gap-3 border-b border-rule/60 py-2 text-[14px]">
+            <span class="dot" :style="{background:`oklch(0.68 0.12 ${g.hue})`}"></span>
+            <span class="flex-1" v-if="g.created">Create <span class="hl">{{ g.name }}</span></span>
+            <span class="flex-1" v-else>Rename <s class="text-ink-3">{{ g.baseName }}</s> to <span class="hl">{{ g.name }}</span></span>
+            <button class="text-[12.5px] text-ink-3 hover:text-ink" @click="undoGroup(g)">Undo</button>
+          </div>
+        </div>
+
+        <div v-for="x in changes" :key="x.c.id" class="mb-5" :class="{'opacity-55': x.held}">
+          <p v-if="x.held" class="mb-0.5 text-[12px] font-medium text-alert">Held back until the conflict is resolved</p>
+          <button class="mb-1 flex w-full items-baseline gap-2 text-left" @click="ui.openId=x.c.id; ui.outbox=false">
+            <span class="text-[15px] font-semibold hover:underline">{{ fullName(x.c.draft) }}</span>
+            <span class="text-[12.5px] text-ink-3">{{ x.c.draft.company }}</span>
+          </button>
+          <div v-if="x.recreate" class="flex items-center gap-3 border-b border-rule/60 py-1.5 text-[14px]">
+            <span class="w-[84px] flex-none text-[12.5px] text-ink-3">Contact</span>
+            <span class="flex-1"><span class="hl">Recreate in Google</span> <span class="text-ink-3">(it was deleted there)</span></span>
+          </div>
+          <div v-for="i in x.items" :key="i.f" class="flex items-start gap-3 border-b border-rule/60 py-1.5 text-[14px]">
+            <span class="w-[84px] flex-none pt-px text-[12.5px] text-ink-3">{{ LABEL[i.f] }}</span>
+            <span v-if="i.groups" class="flex flex-1 flex-wrap gap-x-3 gap-y-1">
+              <span v-for="g in i.added" class="whitespace-nowrap">+ <span class="hl">{{ groupById(g)?.name }}</span>
+                <button class="ml-1 text-[12px] text-ink-3 hover:text-ink" @click="undoGroupChange(x.c,g,true)" :aria-label="'Undo adding to '+groupById(g)?.name">Undo</button></span>
+              <span v-for="g in i.removed" class="whitespace-nowrap text-ink-2">− <s>{{ groupById(g)?.name }}</s>
+                <button class="ml-1 text-[12px] text-ink-3 hover:text-ink" @click="undoGroupChange(x.c,g,false)">Undo</button></span>
+            </span>
+            <span v-else class="min-w-0 flex-1 break-words">
+              <s v-if="i.from!=='—'" class="text-ink-3">{{ i.from }}</s>
+              <span v-if="i.from!=='—'" class="text-ink-3"> → </span>
+              <span class="hl">{{ i.to }}</span>
+            </span>
+            <button v-if="!i.groups" class="text-[12.5px] text-ink-3 hover:text-ink" @click="undoField(x.c,i.f)">Undo</button>
+          </div>
+        </div>
+      </div>
+
+      <footer class="flex items-center gap-3 border-t border-rule px-6 py-4">
+        <button class="btn-quiet -ml-2 text-alert/90 hover:text-alert" @click="discardAll">Discard all</button>
+        <span class="flex-1"></span>
+        <span v-if="conflicted.length" class="text-[12.5px] text-ink-3">{{ conflicted.length }} held back</span>
+        <button class="btn-ink px-4 py-2 text-[14.5px]" @click="push" :disabled="ui.pushing || !pushCount">
+          <svg v-if="ui.pushing" class="spin" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 2a6 6 0 1 0 6 6"/></svg>
+          {{ ui.pushing ? 'Pushing…' : !pushCount && conflicted.length ? 'Resolve conflicts to push' : `Push ${pushCount} ${pushCount===1?'change':'changes'} to Google` }}</button>
+      </footer>
+    </aside>
+  </transition>
+
+  <!-- ============ LABEL PICKER (L) ============ -->
+  <div v-if="ui.picker" class="fixed inset-0 z-50 flex items-start justify-center bg-ink/25 px-4 pt-[14vh]" @click.self="ui.picker=false">
+    <div role="dialog" aria-modal="true" aria-label="Add people to a label" class="w-full max-w-[400px] overflow-hidden rounded-[10px] bg-white shadow-[0_20px_50px_-20px_rgb(26_34_50/.5)]">
+      <input id="pick-input" v-model="ui.pickQuery" @input="ui.pickIndex=0" @keydown="pickKey" placeholder="Add people to…" autocomplete="off"
+             role="combobox" aria-controls="pick-list" :aria-activedescendant="'pick-'+ui.pickIndex"
+             class="w-full border-b border-rule px-4 py-3.5 text-[16px] placeholder:text-ink-3 focus:outline-none">
+      <ul id="pick-list" role="listbox" class="max-h-[50vh] overflow-y-auto p-1.5">
+        <li v-for="(item,i) in pickList" :key="item.g?.id || 'new'" :id="'pick-'+i" role="option" :aria-selected="i===ui.pickIndex"
+            class="flex cursor-pointer items-center gap-2.5 rounded-[6px] px-3 py-2 text-[14.5px]"
+            :class="i===ui.pickIndex ? 'bg-pick text-ink' : 'text-ink-2'" @mouseenter="ui.pickIndex=i" @click="choosePick(item)">
+          <template v-if="item.g">
+            <span class="dot" :style="{background:`oklch(0.68 0.12 ${item.g.hue})`}"></span>
+            <span class="flex-1">{{ item.g.name }}</span>
+            <span class="text-[12.5px] text-ink-3">{{ counts[item.g.id] }}</span>
+          </template>
+          <template v-else>
+            <span class="grid size-2 place-items-center text-ink-3">+</span>
+            <span class="flex-1">Create “{{ item.create }}”</span>
+          </template>
+        </li>
+      </ul>
+      <p class="border-t border-rule px-4 py-2 text-[12.5px] text-ink-3">↑ ↓ to choose, Enter to start adding</p>
+    </div>
+  </div>
+
+  <transition name="toast">
+    <div v-if="ui.toast" role="status" class="fixed bottom-16 left-1/2 z-50 -translate-x-1/2 rounded-[6px] bg-ink px-4 py-2.5 text-[13.5px] text-white shadow-lg">{{ ui.toast }}</div>
+  </transition>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

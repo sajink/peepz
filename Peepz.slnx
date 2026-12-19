@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Peepz.Core/Peepz.Core.csproj" />
+    <Project Path="src/Peepz.Web/Peepz.Web.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Peepz.Tests/Peepz.Tests.csproj" />
+  </Folder>
+</Solution>

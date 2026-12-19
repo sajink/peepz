@@ -1,0 +1,7 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "peepz-web", "runtimeExecutable": "dotnet", "runtimeArgs": ["run", "--project", "src/Peepz.Web", "--launch-profile", "http", "--", "--Peepz:FakeContacts=3000"], "port": 5180 },
+    { "name": "ux", "runtimeExecutable": "python", "runtimeArgs": ["-m", "http.server", "5178", "--directory", "D:/Code/Pers/peepz/ux"], "port": 5178 }
+  ]
+}
