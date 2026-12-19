@@ -137,13 +137,13 @@
                  class="row-grid group relative h-[46px] cursor-default items-center border-b border-rule/50 pr-8 pl-3 text-[14px]"
                  :class="[ui.openId===c.id ? 'bg-pick' : isSel(c.id) ? 'bg-pick/50' : 'hover:bg-paper/50']">
               <span v-if="held(c)" class="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-r bg-alert" title="Conflicts with Google"></span>
-              <span v-else-if="rowDirty(c)" class="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-r bg-hl" title="Has changes not pushed yet"></span>
+              <span v-else-if="rowDirty(c)" class="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-r bg-hl" :title="c.delete ? 'Deleted in Google when you push' : 'Has changes not pushed yet'"></span>
               <label class="grid place-items-center" @click.stop><input type="checkbox" class="accent-ink" :checked="isSel(c.id)" @change="toggle(c.id)" :aria-label="'Select '+fullName(c.draft)"></label>
               <div class="flex min-w-0 items-center gap-2.5 px-2">
                 <img v-if="c.photo" :src="c.photo" alt="" loading="lazy" referrerpolicy="no-referrer" class="size-7 flex-none rounded-full object-cover">
                 <span v-else class="grid size-7 flex-none place-items-center rounded-full text-[11.5px] font-semibold"
                       :style="c.draft.groups[0] ? {background:`oklch(0.93 0.04 ${hue(c.draft.groups[0])})`, color:`oklch(0.38 0.08 ${hue(c.draft.groups[0])})`} : {background:'var(--color-paper)', color:'var(--color-ink-2)'}">{{ initials(c.draft) }}</span>
-                <span class="truncate font-medium"><span :class="{hl: dirty(c,'given')||dirty(c,'family')}">{{ fullName(c.draft) }}</span></span>
+                <span class="truncate font-medium"><s v-if="c.delete" class="text-ink-3">{{ fullName(c.draft) }}</s><span v-else :class="{hl: dirty(c,'given')||dirty(c,'family')}">{{ fullName(c.draft) }}</span></span>
                 <span v-if="held(c)" class="flex-none rounded-full bg-alert/10 px-1.5 text-[11px] leading-[17px] font-medium text-alert">Conflict</span>
                 <span v-if="c.fresh" class="flex-none rounded-full border border-ink/70 px-1.5 text-[11px] font-medium leading-[17px]">New</span>
               </div>
@@ -224,6 +224,7 @@
               <input v-model="ui.companyValue" placeholder="Company name" class="w-44 rounded bg-white/10 px-2 py-1 placeholder:text-white/50 focus:bg-white/20 focus:outline-none" :ref="el=>el&&el.focus()">
               <button class="rounded bg-white px-2.5 py-1 font-medium text-ink">Apply</button>
             </form>
+            <button class="rounded px-2.5 py-1 hover:bg-white/10" @click="deleteSelected">Delete</button>
             <span class="flex-1"></span>
             <button class="rounded px-2.5 py-1 text-white/70 hover:bg-white/10 hover:text-white" @click="clearSel">Clear</button>
           </div>
@@ -270,7 +271,8 @@
         <header class="flex items-center gap-2 px-6 pt-4">
           <button class="btn-quiet -ml-2 lg:hidden" @click="ui.openId=null">‹ Back</button>
           <span class="flex-1"></span>
-          <button v-if="rowDirty(open)" class="btn-quiet" @click="undoContact(open)">Undo all edits</button>
+          <button v-if="rowDirty(open) && !open.delete" class="btn-quiet" @click="undoContact(open)">Undo all edits</button>
+          <button v-if="!open.delete && !open.goneAt && !open.recreate" class="btn-quiet" @click="markDelete([open.id], true)">Delete</button>
           <button class="btn-quiet max-lg:hidden" @click="ui.openId=null" aria-label="Close">✕</button>
         </header>
         <div class="flex-1 overflow-y-auto px-6 pb-8">
@@ -298,6 +300,11 @@
             <button class="ml-1 text-ink-2 underline decoration-rule underline-offset-2 hover:text-ink" @click="undoField(open,f)">Undo</button>
           </p>
 
+          <div v-if="open.delete && !open.changedBeforeDelete" class="mt-5 flex items-center gap-3 rounded-[8px] border border-rule bg-paper/50 px-3 py-2.5 text-[13.5px]">
+            <span class="flex-1">Deleted in Google when you push. peepz can’t bring it back after that.</span>
+            <button class="btn-quiet" @click="markDelete([open.id], false)">Undo delete</button>
+          </div>
+
           <!-- conflicts with Google -->
           <div v-if="held(open)" class="mt-5 overflow-hidden rounded-[8px] border border-rule border-l-[3px] border-l-alert bg-paper/30">
             <p class="px-3 pt-2.5 pb-2 text-[13.5px] font-medium text-alert">Google changed this contact too. Choose which version to keep.</p>
@@ -306,6 +313,13 @@
               <div class="grid grid-cols-2 gap-2">
                 <button class="choice" @click="resolveGone(open,'drop')"><span class="choice-k">Google’s</span><span>Let it go</span><span class="text-[12.5px] text-ink-3">Deletes it here too, with your edits</span></button>
                 <button class="choice" @click="resolveGone(open,'recreate')"><span class="choice-k">Yours</span><span><span class="hl">Recreate in Google</span></span><span class="text-[12.5px] text-ink-3">With your edits, on the next push</span></button>
+              </div>
+            </div>
+            <div v-if="open.changedBeforeDelete" class="border-t border-rule/70 px-3 py-2.5">
+              <p class="mb-2 text-[13.5px] text-ink-2">Changed in Google {{ ago(open.changedBeforeDelete) }}, after you marked it for deletion. The details here are now Google’s.</p>
+              <div class="grid grid-cols-2 gap-2">
+                <button class="choice" @click="resolveGone(open,'keep')"><span class="choice-k">Google’s</span><span>Keep it</span><span class="text-[12.5px] text-ink-3">Takes the delete off</span></button>
+                <button class="choice" @click="resolveGone(open,'delete')"><span class="choice-k">Yours</span><span><span class="hl">Delete anyway</span></span><span class="text-[12.5px] text-ink-3">On the next push</span></button>
               </div>
             </div>
             <div v-for="r in conflictRows(open)" :key="r.f" class="border-t border-rule/70 px-3 py-2.5">
@@ -452,6 +466,13 @@
                 <button class="choice" @click="resolveGone(c,'recreate')"><span class="choice-k">Yours</span><span><span class="hl">Recreate in Google</span></span><span class="text-[12.5px] text-ink-3">With your edits, on the next push</span></button>
               </div>
             </div>
+            <div v-if="c.changedBeforeDelete" class="border-t border-rule/70 px-3 py-2.5">
+              <p class="mb-2 text-[13.5px] text-ink-2">Changed in Google {{ ago(c.changedBeforeDelete) }}, after you marked it for deletion. The details here are now Google’s.</p>
+              <div class="grid grid-cols-2 gap-2">
+                <button class="choice" @click="resolveGone(c,'keep')"><span class="choice-k">Google’s</span><span>Keep it</span><span class="text-[12.5px] text-ink-3">Takes the delete off</span></button>
+                <button class="choice" @click="resolveGone(c,'delete')"><span class="choice-k">Yours</span><span><span class="hl">Delete anyway</span></span><span class="text-[12.5px] text-ink-3">On the next push</span></button>
+              </div>
+            </div>
             <div v-for="r in conflictRows(c)" :key="r.f" class="border-t border-rule/70 px-3 py-2.5">
               <div class="mb-1.5 flex flex-wrap items-baseline gap-x-2 text-[12.5px] text-ink-3">
                 <span class="font-medium text-ink-2">{{ r.label }}</span><span>was <s>{{ r.was }}</s></span>
@@ -484,6 +505,11 @@
             <span class="text-[15px] font-semibold hover:underline">{{ fullName(x.c.draft) }}</span>
             <span class="text-[12.5px] text-ink-3">{{ x.c.draft.company }}</span>
           </button>
+          <div v-if="x.del" class="flex items-center gap-3 border-b border-rule/60 py-1.5 text-[14px]">
+            <span class="w-[84px] flex-none text-[12.5px] text-ink-3">Contact</span>
+            <span class="flex-1"><span class="hl">Delete from Google</span> <span class="text-ink-3">(can’t be undone after the push)</span></span>
+            <button class="text-[12.5px] text-ink-3 hover:text-ink" @click="markDelete([x.c.id], false)">Undo</button>
+          </div>
           <div v-if="x.recreate" class="flex items-center gap-3 border-b border-rule/60 py-1.5 text-[14px]">
             <span class="w-[84px] flex-none text-[12.5px] text-ink-3">Contact</span>
             <span class="flex-1"><span class="hl">Recreate in Google</span> <span class="text-ink-3">(it was deleted there)</span></span>

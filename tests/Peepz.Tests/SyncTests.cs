@@ -352,6 +352,102 @@ public class SyncTests
     }
 
     [Fact]
+    public async Task Delete_goes_to_google_on_push()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_kiran, d => d.Title = "Ignored");                   // other edits don't matter once it's deleted
+        await _sync.MarkDeleteAsync(Me, [_kiran, _fatima], true);
+        Assert.True((await Row(_kiran)).HasEdits);
+        Assert.True(_google.Exists(_kiran));                             // nothing happens in Google before push
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(2, r.Contacts);
+        Assert.Empty(r.Failed);
+        Assert.False(_google.Exists(_kiran));
+        Assert.False(_google.Exists(_fatima));
+        Assert.Null(await _store.GetContactAsync(Me, _kiran));
+        Assert.NotNull(await _store.GetContactAsync(Me, _sofia));
+
+        var check = await _sync.CheckAsync(Me, _google);                // Google reports them deleted: nothing to ask
+        Assert.Equal(0, check.Conflicts);
+    }
+
+    [Fact]
+    public async Task Undoing_a_delete_restores_your_edits()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_kiran, d => d.Title = "Keep me");
+        await _sync.MarkDeleteAsync(Me, [_kiran], true);
+        await _sync.MarkDeleteAsync(Me, [_kiran], false);
+
+        await _sync.PushAsync(Me, _google);
+
+        Assert.True(_google.Exists(_kiran));
+        Assert.Equal("Keep me", (string)_google.Peek(_kiran)["organizations"]![0]!["title"]!);
+    }
+
+    [Fact]
+    public async Task Contact_changed_in_google_is_not_deleted_until_you_look()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await _sync.MarkDeleteAsync(Me, [_sofia], true);
+        _google.EditOutside(_sofia, p => Title(p, "Changed meanwhile"));
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(0, r.Contacts);
+        Assert.Equal(1, r.NewConflicts);
+        Assert.True(_google.Exists(_sofia));
+        var row = await Row(_sofia);
+        Assert.NotNull(row.ChangedBeforeDelete);
+        Assert.Equal("Changed meanwhile", row.Base.Title);              // you see what changed
+
+        await _sync.ResolveAsync(Me, _sofia, null, "delete");
+        await _sync.PushAsync(Me, _google);
+        Assert.False(_google.Exists(_sofia));
+    }
+
+    [Fact]
+    public async Task Check_flags_a_contact_changed_in_google_that_you_are_deleting()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await _sync.MarkDeleteAsync(Me, [_sofia], true);
+        _google.EditOutside(_sofia, p => Title(p, "Changed meanwhile"));
+
+        var check = await _sync.CheckAsync(Me, _google);
+
+        Assert.Equal(1, check.Conflicts);
+        Assert.NotNull((await Row(_sofia)).ChangedBeforeDelete);
+        await _sync.ResolveAsync(Me, _sofia, null, "keep");
+        var row = await Row(_sofia);
+        Assert.False(row.Delete);
+        Assert.False(row.HasEdits);
+    }
+
+    [Fact]
+    public async Task Contact_deleted_in_google_while_marked_just_goes()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await _sync.MarkDeleteAsync(Me, [_kiran], true);
+        _google.DeleteOutside(_kiran);
+
+        var check = await _sync.CheckAsync(Me, _google);
+
+        Assert.Equal(0, check.Conflicts);
+        Assert.Null(await _store.GetContactAsync(Me, _kiran));
+    }
+
+    [Fact]
+    public async Task Discard_takes_delete_marks_off()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await _sync.MarkDeleteAsync(Me, [_kiran], true);
+        await _sync.DiscardAllAsync(Me);
+        Assert.False((await Row(_kiran)).HasEdits);
+    }
+
+    [Fact]
     public async Task Saving_a_draft_equal_to_google_clears_it()
     {
         await _sync.CheckAsync(Me, _google);

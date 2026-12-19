@@ -109,6 +109,9 @@ public sealed class GooglePeopleApi(HttpClient http, Func<CancellationToken, Tas
 
     private static GoogleGroup ToGroup(JsonObject g) => new((string)g["resourceName"]!, (string?)g["name"] ?? "", (string?)g["etag"] ?? "");
 
+    public Task DeletePersonAsync(string resourceName, CancellationToken ct = default) =>
+        Send(HttpMethod.Delete, $"{resourceName}:deleteContact", null, ct);
+
     private async Task<JsonObject> Send(HttpMethod method, string url, JsonObject? body, CancellationToken ct)
     {
         for (var attempt = 0; ; attempt++)

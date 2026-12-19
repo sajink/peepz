@@ -95,14 +95,18 @@ public sealed class ContactRow
     public DateTimeOffset? GoneAt { get; set; }
     /// <summary>You chose to recreate a contact that Google deleted.</summary>
     public bool Recreate { get; set; }
+    /// <summary>You marked it to be deleted in Google on the next push. The draft is kept so undo restores it.</summary>
+    public bool Delete { get; set; }
+    /// <summary>Google changed a contact you marked for deletion: you look at it before it goes.</summary>
+    public DateTimeOffset? ChangedBeforeDelete { get; set; }
     /// <summary>Arrived on the latest check.</summary>
     public bool Fresh { get; set; }
     /// <summary>Fields Google changed that merged without asking, on the latest check.</summary>
     public List<string> Merged { get; set; } = [];
     public string? Photo { get; set; }
 
-    public bool Held => GoneAt is not null || Conflicts.Count > 0;
-    public bool HasEdits => Recreate || (Draft is not null && !ContactFields.Same(Base, Draft));
+    public bool Held => GoneAt is not null || ChangedBeforeDelete is not null || Conflicts.Count > 0;
+    public bool HasEdits => Recreate || Delete || (Draft is not null && !ContactFields.Same(Base, Draft));
     public ContactData Current => Draft ?? Base;
 
     /// <summary>Drops the draft once it matches Google again.</summary>

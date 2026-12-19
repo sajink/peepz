@@ -19,6 +19,8 @@ public interface IPeopleApi
     /// </summary>
     Task<Dictionary<string, PersonUpdate>> UpdatePeopleAsync(IReadOnlyDictionary<string, JsonObject> people, string updatePersonFields, CancellationToken ct = default);
     Task<JsonObject> CreatePersonAsync(JsonObject person, CancellationToken ct = default);
+    /// <summary>Deletes one contact. Google takes no etag here. Throws HttpRequestException 404 if it's already gone.</summary>
+    Task DeletePersonAsync(string resourceName, CancellationToken ct = default);
     Task<GoogleGroup> CreateGroupAsync(string name, CancellationToken ct = default);
     Task<GoogleGroup> RenameGroupAsync(string resourceName, string etag, string name, CancellationToken ct = default);
     /// <summary>

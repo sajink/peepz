@@ -69,6 +69,7 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
             row.GoneAt = null;
             var outcome = ContactMerge.Merge(row, m.Data, m.Etag, m.UpdatedAt);
             row.Merged = [.. outcome.Merged];
+            if (row.Delete && outcome.Merged.Count + outcome.Conflicts.Count > 0) { row.ChangedBeforeDelete = m.UpdatedAt; conflicts++; }
             if (outcome.Merged.Count > 0) updated++;
             conflicts += outcome.Conflicts.Count;
             save[row.Id] = row;
@@ -93,7 +94,7 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
     // Deleted in Google: a conflict when you have edits waiting, otherwise it just goes.
     private static bool Gone(ContactRow row, DateTimeOffset at)
     {
-        if (!row.HasEdits) return false;
+        if (!row.HasEdits || row.Delete) return false;     // nothing to keep, or you were deleting it anyway
         row.GoneAt = at;
         row.Recreate = false;
         return true;
@@ -177,7 +178,12 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
         // A draft can't point at a group whose creation failed.
         foreach (var r in waiting) r.Draft?.Groups.RemoveAll(g => !userGroupIds.Contains(g));
 
-        // Label changes first, in bulk: one call per label instead of one per person.
+        // Deletes first: other changes to these contacts don't need to go.
+        var deleting = waiting.Where(r => r.Delete).ToList();
+        (held, newConflicts) = await PushDeletesAsync(account, api, deleting, userGroupIds, pushed, failed, held, newConflicts, ct);
+        waiting = waiting.Where(r => !r.Delete).ToList();
+
+        // Label changes next, in bulk: one call per label instead of one per person.
         var skip = await PushMembershipsAsync(account, api, waiting.Where(r => !r.Recreate && r.Draft is not null).ToList(), pushed, failed, ct);
 
         var rest = waiting.Where(r => !skip.Contains(r.Id) && r.HasEdits).ToList();
@@ -256,6 +262,66 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
             await store.SaveContactsAsync(account, save, ct);
         }
         return new PushResult(pushed.Count, groups.Count(g => g.Pushed), held, failed, newConflicts);
+    }
+
+    /// <summary>
+    /// Deletes contacts in Google, 200 at a time: one read of Google's latest copies, then a delete each
+    /// (Google has no bulk delete). One changed in Google since your last check is held back, so you can
+    /// see what changed before it goes. One Google no longer has is simply removed here.
+    /// </summary>
+    private async Task<(int Held, int NewConflicts)> PushDeletesAsync(string account, IPeopleApi api, List<ContactRow> rows, HashSet<string> userGroupIds,
+        HashSet<string> pushed, List<PushFailure> failed, int held, int newConflicts, CancellationToken ct)
+    {
+        foreach (var chunk in rows.Chunk(IPeopleApi.MaxBatch))
+        {
+            Dictionary<string, JsonObject?> fresh;
+            try { fresh = await api.GetPeopleAsync(chunk.Select(r => r.ResourceName).ToList(), ct); }
+            catch (HttpRequestException ex) { foreach (var r in chunk) failed.Add(new(r.Id, DisplayName(r.Current), ex.Message)); continue; }
+
+            var gone = new List<string>();
+            var save = new List<ContactRow>();
+            foreach (var row in chunk)
+            {
+                if (fresh.GetValueOrDefault(row.ResourceName) is not { } person) { gone.Add(row.Id); pushed.Add(row.Id); continue; }
+                var latest = PersonMapper.FromPerson(person, userGroupIds);
+                if (latest.Etag != row.Etag)
+                {
+                    var outcome = ContactMerge.Merge(row, latest.Data, latest.Etag, latest.UpdatedAt);
+                    row.Merged = [.. outcome.Merged];
+                    row.ChangedBeforeDelete = latest.UpdatedAt;
+                    held++; newConflicts++;
+                    save.Add(row);
+                    continue;
+                }
+                try
+                {
+                    await api.DeletePersonAsync(row.ResourceName, ct);
+                    gone.Add(row.Id); pushed.Add(row.Id);
+                }
+                catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { gone.Add(row.Id); pushed.Add(row.Id); }
+                catch (HttpRequestException ex) { failed.Add(new(row.Id, DisplayName(row.Current), ex.Message)); }
+            }
+            if (save.Count > 0) await store.SaveContactsAsync(account, save, ct);
+            if (gone.Count > 0) await store.DeleteContactsAsync(account, gone, ct);
+        }
+        return (held, newConflicts);
+    }
+
+    /// <summary>Marks contacts to be deleted in Google on the next push, or takes the mark off.</summary>
+    public async Task<List<ContactRow>> MarkDeleteAsync(string account, IEnumerable<string> ids, bool delete, CancellationToken ct = default)
+    {
+        var rows = new List<ContactRow>();
+        foreach (var id in ids.Distinct())
+        {
+            var row = await store.GetContactAsync(account, id, ct) ?? throw new KeyNotFoundException(id);
+            // Deleted in Google already, or not in Google yet: those have their own choices.
+            if (row.GoneAt is not null || row.Recreate) continue;
+            row.Delete = delete;
+            row.ChangedBeforeDelete = null;
+            rows.Add(row);
+        }
+        await store.SaveContactsAsync(account, rows, ct);
+        return rows;
     }
 
     /// <summary>
@@ -384,7 +450,15 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
     public async Task<ContactRow?> ResolveAsync(string account, string id, string? field, string pick, CancellationToken ct = default)
     {
         var row = await store.GetContactAsync(account, id, ct) ?? throw new KeyNotFoundException(id);
-        if (field is null)
+        if (field is null && row.ChangedBeforeDelete is not null)
+        {
+            // Google changed a contact you're deleting: delete it anyway, or keep it.
+            if (pick is not ("delete" or "keep")) throw new ArgumentException("Pick 'delete' or 'keep'.", nameof(pick));
+            row.ChangedBeforeDelete = null;
+            row.Delete = pick == "delete";
+            row.Tidy();
+        }
+        else if (field is null)
         {
             if (row.GoneAt is null) throw new InvalidOperationException("This contact wasn't deleted in Google.");
             if (pick == "drop") { await store.DeleteContactsAsync(account, [id], ct); return null; }
@@ -398,7 +472,7 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
 
     public async Task DiscardAllAsync(string account, CancellationToken ct = default)
     {
-        var rows = (await store.ListContactsAsync(account, ct)).Where(r => r.Draft is not null || r.Recreate).ToList();
+        var rows = (await store.ListContactsAsync(account, ct)).Where(r => r.Draft is not null || r.Recreate || r.Delete).ToList();
         // A contact you were going to recreate no longer exists in Google, so discarding it removes it.
         // So does one Google deleted while you had edits. A conflict without your edits is just Google's value.
         await store.DeleteContactsAsync(account, rows.Where(r => r.Recreate || r.GoneAt is not null).Select(r => r.Id), ct);
@@ -407,6 +481,8 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
         {
             foreach (var f in r.Conflicts.Keys.ToList()) ContactMerge.Resolve(r, f, "theirs");
             r.Draft = null;
+            r.Delete = false;
+            r.ChangedBeforeDelete = null;
         }
         await store.SaveContactsAsync(account, keep, ct);
         var groups = await store.ListGroupsAsync(account, ct);

@@ -24,6 +24,8 @@ rows are one partition, so writes batch 100 at a time.
 | `Conflicts`  | JSON: field → Google's newer value, for fields both sides changed                      |
 | `GoneAt`     | Google deleted the contact while you had edits                                         |
 | `Recreate`   | You chose to recreate it; the next push creates a new contact                          |
+| `Delete`     | You marked it for deletion; the next push deletes it in Google (the draft stays for undo) |
+| `ChangedBeforeDelete` | Google changed it after you marked it; it waits for Keep it or Delete anyway  |
 | `Fresh`      | Arrived on the latest check (the "New from Google" view)                               |
 | `Merged`     | JSON: fields Google changed that merged without asking, on the latest check            |
 | `Photo`      | Google's photo URL (read-only in v1)                                                   |
@@ -70,15 +72,24 @@ They never conflict.
 A contact deleted in Google just goes when you had no edits. With edits, it's a conflict. Let it go
 deletes it here; Recreate makes a new contact with your edits on the next push.
 
+A contact you marked for deletion follows its own rules. If Google changed it, the change merges as usual,
+and the contact waits for you to choose Keep it or Delete anyway, so nothing you haven't seen is deleted.
+If Google deleted it too, it's simply removed here.
+
 ## Push
 
 1. Groups made here are created in Google first, and drafts switch to the new ids. Renames follow.
-2. **Label changes go in bulk.** Every label added or removed is sent with `contactGroups.members.modify`:
+2. **Deletes go next.** Contacts you marked are read from Google 200 at a time. One whose etag moved since
+   the last check is held back as above. The rest are deleted one call each, since Google has no bulk
+   delete and `deleteContact` takes no etag. One Google no longer has is just removed here. Other edits to
+   a contact being deleted aren't sent. Google's docs don't say whether these deletes go to the Contacts
+   trash, so peepz treats them as permanent and asks before a push that deletes anything.
+3. **Label changes go in bulk.** Every label added or removed is sent with `contactGroups.members.modify`:
    one call per label, up to 1000 people to add and 1000 to remove per call. Membership is a set, so
    nothing in Google can be overwritten and no etag check is needed. Each contact's `Base` takes the new
    labels, and a contact with nothing else changed leaves the push list. Google's etag for these contacts
    moves; the next check sees that, finds nothing different, and asks nothing.
-3. **Field edits go 200 contacts at a time:**
+4. **Field edits go 200 contacts at a time:**
    - One `people:batchGet` reads Google's latest copies. Where a contact's etag moved since the last check,
      the same merge runs. A new conflict holds the contact back, an unrelated change merges, and a contact
      Google no longer has becomes a deleted-in-Google conflict.
@@ -88,7 +99,7 @@ deletes it here; Recreate makes a new contact with your edits on the next push.
    - Entries peepz doesn't show are kept as they are, for example a second organisation or the My Contacts
      membership. Google's reply becomes the new `Base`, and the draft is cleared.
    - A contact changed in Google between the read and the update fails alone on its etag; the others go.
-4. A failure leaves that contact in the push list with the reason, and everything else still goes. A failure
+5. A failure leaves that contact in the push list with the reason, and everything else still goes. A failure
    could be an etag clash, Google refusing a value, or a contact Google no longer has when its label is sent.
 
 Calls go one after another, never in parallel, because Google asks for one user's mutations to be sent in

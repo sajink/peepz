@@ -183,6 +183,20 @@ public sealed class FakePeopleApi : IPeopleApi
         }
     }
 
+    public Task DeletePersonAsync(string resourceName, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            var id = resourceName["people/".Length..];
+            if (!_people.TryGetValue(id, out var e) || e.Deleted) throw new HttpRequestException("Not found", null, System.Net.HttpStatusCode.NotFound);
+            Writes++;
+            _people[id] = (e.Person, ++_version, true);
+            return Task.CompletedTask;
+        }
+    }
+
+    public bool Exists(string id) { lock (_lock) return _people.TryGetValue(id, out var e) && !e.Deleted; }
+
     public Task<GoogleGroup> CreateGroupAsync(string name, CancellationToken ct = default)
     {
         lock (_lock) { Writes++; return Task.FromResult(_groups[AddGroup(name)]); }

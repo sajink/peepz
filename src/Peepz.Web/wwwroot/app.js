@@ -90,7 +90,7 @@ createApp({
     });
 
     // ---------------------------------------------------------------- loading
-    const fromServer = (r) => ({ ...r, draft: clone(r.draft || r.base), merged: r.merged || null, conflicts: r.conflicts || null, goneAt: r.goneAt ? Date.parse(r.goneAt) : null });
+    const fromServer = (r) => ({ ...r, draft: clone(r.draft || r.base), merged: r.merged || null, conflicts: r.conflicts || null, goneAt: r.goneAt ? Date.parse(r.goneAt) : null, changedBeforeDelete: r.changedBeforeDelete ? Date.parse(r.changedBeforeDelete) : null });
     function applyState(s) {
       groups.splice(0, groups.length, ...s.groups);
       contacts.splice(0, contacts.length, ...s.contacts.map(fromServer));
@@ -284,7 +284,7 @@ createApp({
       if (!k) { k = computed(() => FIELDS.filter(([f]) => dirty(c, f)).map(([f]) => f)); dirtyCache.set(c, k); }
       return k.value;
     }
-    const rowDirty = (c) => c.recreate || dirtyFields(c).length > 0;
+    const rowDirty = (c) => c.recreate || c.delete || dirtyFields(c).length > 0;
 
     // Typing in the editor saves the open contact.
     let watchedId = null;
@@ -296,9 +296,9 @@ createApp({
 
     // ---------------------------------------------------------------- conflicts
     const conflictFields = (c) => Object.keys(c.conflicts || {});
-    const held = (c) => !!c.goneAt || conflictFields(c).length > 0;
+    const held = (c) => !!c.goneAt || !!c.changedBeforeDelete || conflictFields(c).length > 0;
     const conflicted = computed(() => contacts.filter(held));
-    const conflictCount = computed(() => conflicted.value.reduce((n, c) => n + (c.goneAt ? 1 : conflictFields(c).length), 0));
+    const conflictCount = computed(() => conflicted.value.reduce((n, c) => n + (c.goneAt || c.changedBeforeDelete ? 1 : conflictFields(c).length), 0));
     const conflictRows = (c) => conflictFields(c).map((f) => {
       const k = c.conflicts[f];
       return { f, label: LABEL[f], was: fmt(f, c.base[f]), theirs: fmt(f, k.theirs), mine: fmt(f, c.draft[f]), at: Date.parse(k.at) };
@@ -315,7 +315,12 @@ createApp({
           if (ui.openId === c.id) ui.openId = null;
         }
         if (quiet) return;
-        if (!field) say(pick === 'recreate' ? `${fullName(c.draft)} will be recreated in Google when you push` : `Let ${fullName(c.draft)} go`);
+        if (!field) say({
+          recreate: `${fullName(c.draft)} will be recreated in Google when you push`,
+          drop: `Let ${fullName(c.draft)} go`,
+          delete: `${fullName(c.draft)} will be deleted in Google when you push`,
+          keep: `Kept ${fullName(c.draft)}`,
+        }[pick]);
         else if (r && !held(byId(r.id))) say(`${fullName(c.draft)} is resolved${rowDirty(byId(r.id)) ? ' and ready to push' : ''}`);
       } catch (e) { failed(e); }
     }
@@ -325,6 +330,7 @@ createApp({
       for (const c of [...conflicted.value]) {
         for (const f of conflictFields(c)) await resolve(byId(c.id) || c, f, pick, true);
         if (c.goneAt) await resolve(c, null, pick === 'mine' ? 'recreate' : 'drop', true);
+        if (c.changedBeforeDelete) await resolve(c, null, pick === 'mine' ? 'delete' : 'keep', true);
       }
       say(pick === 'mine' ? 'Kept all your versions' : 'Used Google’s version everywhere');
     }
@@ -349,6 +355,8 @@ createApp({
     const changes = computed(() => {
       const out = [];
       contacts.forEach((c) => {
+        // A contact being deleted shows only that: its other edits won't go.
+        if (c.delete) { out.push({ c, items: [], held: held(c), del: true }); return; }
         const fs = dirtyFields(c);
         if (!fs.length && !c.recreate) return;
         const items = [];
@@ -365,7 +373,7 @@ createApp({
       });
       return out;
     });
-    const size = (x) => (x.recreate ? 1 : 0) + x.items.reduce((m, i) => m + (i.groups ? i.added.length + i.removed.length : 1), 0);
+    const size = (x) => (x.recreate || x.del ? 1 : 0) + x.items.reduce((m, i) => m + (i.groups ? i.added.length + i.removed.length : 1), 0);
     const groupChanges = computed(() => groups.filter((g) => g.created || g.name !== g.baseName));
     const changeCount = computed(() => groupChanges.value.length + changes.value.reduce((n, x) => n + size(x), 0));
     const pushCount = computed(() => changeCount.value - changes.value.filter((x) => x.held).reduce((n, x) => n + size(x), 0));
@@ -425,7 +433,21 @@ createApp({
     }
     const removeItem = (c, f, i) => c.draft[f].splice(i, 1);
     function undoField(c, f) { c.draft[f] = clone(c.base[f]); touch(c); }
-    function undoContact(c) { c.draft = clone(c.base); touch(c); }
+    function undoContact(c) { c.draft = clone(c.base); touch(c); if (c.delete) markDelete([c.id], false, true); }
+
+    // Marking is only here until you push, like any other edit.
+    async function markDelete(ids, on, quiet) {
+      try {
+        await flush();
+        const rows = await call('POST', '/api/contacts/delete', { ids, delete: on });
+        rows.forEach(replaceContact);
+        if (quiet) return;
+        const who = rows.length === 1 ? fullName(byId(rows[0].id).draft) : `${rows.length} contacts`;
+        say(on ? `${who} will be deleted in Google when you push` : `${who} won’t be deleted`);
+      } catch (e) { failed(e); }
+    }
+    function deleteSelected() { const ids = [...ui.selected]; clearSel(); markDelete(ids, true); }
+    const deleteCount = computed(() => changes.value.filter((x) => x.del && !x.held).length);
     function undoGroupChange(c, gid, wasAdded) {
       if (wasAdded) c.draft.groups = c.draft.groups.filter((g) => g !== gid);
       else c.draft.groups.push(gid);
@@ -575,6 +597,8 @@ createApp({
     }
     async function push() {
       if (ui.pushing) return;
+      const n = deleteCount.value;
+      if (n && !confirm(`This push deletes ${n} ${n === 1 ? 'contact' : 'contacts'} in Google. peepz can’t bring ${n === 1 ? 'it' : 'them'} back. Push?`)) return;
       ui.pushing = true;
       try {
         await flush();
@@ -665,7 +689,7 @@ createApp({
 
     return {
       ui, me, groups, contacts, visible, open, counts, viewTitle, changes, groupChanges, changeCount,
-      LABEL, fullName, initials, groupById, isGroup, hue, dirty, rowDirty, fmt, isSel, allSel,
+      LABEL, fullName, initials, groupById, isGroup, hue, dirty, rowDirty, fmt, isSel, allSel, markDelete, deleteSelected, deleteCount,
       rowClick, toggle, toggleAll, clearSel, addToGroup, removeFromGroup, toggleGroup, setCompany,
       addItem, removeItem, undoField, undoContact, undoGroupChange, createGroup, renameGroup, undoGroup,
       dragStart, drop, byId, pull, push, discardAll, simulate, ago, go,

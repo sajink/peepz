@@ -24,6 +24,7 @@ public sealed class AccountLocks
 }
 
 public sealed record DraftIn(string Id, ContactData Draft);
+public sealed record DeleteIn(string[] Ids, bool Delete);
 public sealed record GroupIn(string Name);
 public sealed record ResolveIn(string? Field, string Pick);
 
@@ -58,6 +59,19 @@ public static class PeepzApi
             try
             {
                 var rows = await sync.SaveDraftsAsync(Account(user), drafts.Select(d => (d.Id, Clean(d.Draft))), ct);
+                return Results.Ok(rows.Select(ContactOut));
+            }
+            catch (KeyNotFoundException) { return Results.Problem("That contact no longer exists. Refresh to see the latest.", statusCode: 404); }
+        });
+
+        // Marks contacts to be deleted in Google on the next push (delete: false takes the mark off).
+        api.MapPost("/contacts/delete", async (DeleteIn input, ClaimsPrincipal user, SyncService sync, AccountLocks locks, CancellationToken ct) =>
+        {
+            if (input.Ids.Length > 5000) return Results.Problem("Mark at most 5000 contacts at a time.", statusCode: 400);
+            using var _ = await locks.TakeAsync(Account(user), ct);
+            try
+            {
+                var rows = await sync.MarkDeleteAsync(Account(user), input.Ids, input.Delete, ct);
                 return Results.Ok(rows.Select(ContactOut));
             }
             catch (KeyNotFoundException) { return Results.Problem("That contact no longer exists. Refresh to see the latest.", statusCode: 404); }
@@ -181,6 +195,8 @@ public static class PeepzApi
         conflicts = r.Conflicts.Count == 0 ? null : r.Conflicts,
         goneAt = r.GoneAt,
         recreate = r.Recreate,
+        delete = r.Delete,
+        changedBeforeDelete = r.ChangedBeforeDelete,
         fresh = r.Fresh,
         merged = r.Merged.Count == 0 ? null : r.Merged,
         photo = r.Photo,
