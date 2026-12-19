@@ -34,7 +34,8 @@ var allowed = (config["Peepz:AllowedEmails"] ?? "").Split(',', StringSplitOption
 var auth = builder.Services.AddAuthentication(o =>
     {
         o.DefaultScheme = CookieAuthenticationDefaults.AuthenticationScheme;
-        o.DefaultChallengeScheme = useGoogle ? GoogleDefaults.AuthenticationScheme : CookieAuthenticationDefaults.AuthenticationScheme;
+        // Always the cookie: the API then answers 401 and pages go to /signin, which alone talks to Google.
+        o.DefaultChallengeScheme = CookieAuthenticationDefaults.AuthenticationScheme;
     })
     .AddCookie(o =>
     {
