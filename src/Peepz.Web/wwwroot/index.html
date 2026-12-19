@@ -197,7 +197,7 @@
           <div v-if="sections.length > 1" ref="railEl" aria-hidden="true"
                class="absolute top-1.5 right-1 bottom-1.5 z-[2] flex w-6 cursor-pointer touch-none flex-col items-center justify-center select-none"
                @pointerdown="railDown" @pointermove="railMove" @pointerup="railUp" @pointercancel="railUp">
-            <span v-for="L in LETTERS" :key="L" class="grid max-h-[19px] w-full place-items-center" :style="{height: `calc(100% / ${LETTERS.length})`}">
+            <span v-for="L in LETTERS" :key="L" :data-letter="L" class="grid max-h-[19px] w-full place-items-center" :style="{height: `calc(100% / ${LETTERS.length})`}">
               <span class="grid size-[17px] place-items-center rounded-full text-[10.5px] leading-none font-semibold"
                     :class="L===ui.letter ? 'bg-ink text-white' : present.has(L) ? 'text-ink-2 hover:text-ink' : 'text-ink-3/35'">{{ L }}</span>
             </span>

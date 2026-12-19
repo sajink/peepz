@@ -262,8 +262,11 @@ createApp({
     }
     let scrubbing = false;
     function railAt(e) {
+      // The letters are centred in the rail and capped in height, so map against where they are drawn.
       const r = railEl.value.getBoundingClientRect();
-      const i = Math.max(0, Math.min(LETTERS.length - 1, Math.floor(((e.clientY - r.top) / r.height) * LETTERS.length)));
+      const cells = railEl.value.querySelectorAll('[data-letter]');
+      const top = cells[0].getBoundingClientRect().top, bottom = cells[cells.length - 1].getBoundingClientRect().bottom;
+      const i = Math.max(0, Math.min(LETTERS.length - 1, Math.floor(((e.clientY - top) / (bottom - top)) * LETTERS.length)));
       ui.scrub = LETTERS[i]; ui.scrubY = Math.max(0, Math.min(r.height - 48, e.clientY - r.top - 24));
       jumpTo(LETTERS[i]);
     }
