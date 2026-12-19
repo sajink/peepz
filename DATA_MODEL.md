@@ -78,15 +78,18 @@ deletes it here; Recreate makes a new contact with your edits on the next push.
    nothing in Google can be overwritten and no etag check is needed. Each contact's `Base` takes the new
    labels, and a contact with nothing else changed leaves the push list. Google's etag for these contacts
    moves; the next check sees that, finds nothing different, and asks nothing.
-3. **Everything else goes one contact at a time:**
-   - Google's latest copy is read first. If its etag moved since the last check, the same merge runs. A new
-     conflict holds the contact back, and an unrelated change merges.
-   - Only the changed fields go, as `updateContact` with an `updatePersonFields` mask and the etag. Entries
-     peepz doesn't show are kept as they are, for example a second organisation or the My Contacts membership.
-   - Google's reply becomes the new `Base`, and the draft is cleared.
+3. **Field edits go 200 contacts at a time:**
+   - One `people:batchGet` reads Google's latest copies. Where a contact's etag moved since the last check,
+     the same merge runs. A new conflict holds the contact back, an unrelated change merges, and a contact
+     Google no longer has becomes a deleted-in-Google conflict.
+   - The rest go in one `people:batchUpdateContacts` per field mask, each with its etag. Contacts are grouped
+     by mask so that a call never rewrites a field that didn't change. A bulk company edit is one mask
+     (`organizations`), so 200 contacts take one read and one update.
+   - Entries peepz doesn't show are kept as they are, for example a second organisation or the My Contacts
+     membership. Google's reply becomes the new `Base`, and the draft is cleared.
+   - A contact changed in Google between the read and the update fails alone on its etag; the others go.
 4. A failure leaves that contact in the push list with the reason, and everything else still goes. A failure
    could be an etag clash, Google refusing a value, or a contact Google no longer has when its label is sent.
 
-Field edits go one at a time because Google asks for one user's mutations to be sent in sequence. Each takes
-two calls (read, then update), so a few hundred field edits take a few minutes. `batchUpdateContacts` (200
-per call) would speed that up later. Label changes are already fast: 1000 people take one call.
+Calls go one after another, never in parallel, because Google asks for one user's mutations to be sent in
+sequence. A bulk edit of 2000 contacts takes about 20 calls; adding 1000 people to a label takes one.

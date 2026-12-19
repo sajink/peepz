@@ -46,11 +46,43 @@ public sealed class GooglePeopleApi(HttpClient http, Func<CancellationToken, Tas
         return list;
     }
 
-    public Task<JsonObject> GetPersonAsync(string resourceName, CancellationToken ct = default) =>
-        Send(HttpMethod.Get, $"{resourceName}?personFields={PersonMapper.PersonFields}", null, ct);
+    public async Task<Dictionary<string, JsonObject?>> GetPeopleAsync(IReadOnlyCollection<string> resourceNames, CancellationToken ct = default)
+    {
+        var result = resourceNames.ToDictionary(r => r, _ => (JsonObject?)null);
+        if (resourceNames.Count == 0) return result;
+        var query = string.Join('&', resourceNames.Select(r => "resourceNames=" + Uri.EscapeDataString(r)));
+        var res = await Send(HttpMethod.Get, $"people:batchGet?personFields={PersonMapper.PersonFields}&{query}", null, ct);
+        foreach (var r in (res["responses"] as JsonArray ?? []).OfType<JsonObject>())
+            if ((string?)r["requestedResourceName"] is { } name && r["person"] is JsonObject p && (r["status"]?["code"]?.GetValue<int>() ?? 0) == 0)
+                result[name] = (JsonObject)p.DeepClone();
+        return result;
+    }
 
-    public Task<JsonObject> UpdatePersonAsync(string resourceName, JsonObject person, string updatePersonFields, CancellationToken ct = default) =>
-        Send(HttpMethod.Patch, $"{resourceName}:updateContact?updatePersonFields={updatePersonFields}&personFields={PersonMapper.PersonFields}", person, ct);
+    public async Task<Dictionary<string, PersonUpdate>> UpdatePeopleAsync(IReadOnlyDictionary<string, JsonObject> people, string updatePersonFields, CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, PersonUpdate>();
+        if (people.Count == 0) return result;
+        var contacts = new JsonObject();
+        foreach (var (name, body) in people) contacts[name] = body.DeepClone();
+        var res = await Send(HttpMethod.Post, "people:batchUpdateContacts", new JsonObject
+        {
+            ["contacts"] = contacts,
+            ["updateMask"] = updatePersonFields,
+            ["readMask"] = PersonMapper.PersonFields,
+        }, ct);
+        var results = res["updateResult"] as JsonObject ?? [];
+        foreach (var name in people.Keys)
+        {
+            var r = results[name] as JsonObject;
+            var code = r?["status"]?["code"]?.GetValue<int>() ?? 0;
+            var message = (string?)r?["status"]?["message"];
+            if (r?["person"] is JsonObject p && code == 0) result[name] = new PersonUpdate((JsonObject)p.DeepClone(), null);
+            else if (code == 9 || message?.Contains("etag", StringComparison.OrdinalIgnoreCase) == true)
+                result[name] = new PersonUpdate(null, "Changed in Google while pushing. Check Google, then push again.", EtagMismatch: true);
+            else result[name] = new PersonUpdate(null, message ?? "Google didn't say what went wrong.");
+        }
+        return result;
+    }
 
     public Task<JsonObject> CreatePersonAsync(JsonObject person, CancellationToken ct = default) =>
         Send(HttpMethod.Post, $"people:createContact?personFields={PersonMapper.PersonFields}", person, ct);

@@ -299,6 +299,59 @@ public class SyncTests
     }
 
     [Fact]
+    public async Task Bulk_company_edit_goes_200_at_a_time()
+    {
+        var many = Enumerable.Range(0, 450).Select(i => _google.AddPerson(new ContactData { Given = "P" + i, Company = "Old Co" })).ToList();
+        await _sync.CheckAsync(Me, _google);
+        await _sync.SaveDraftsAsync(Me, (await _store.ListContactsAsync(Me)).Where(x => many.Contains(x.Id))
+            .Select(x => { var d = x.Base.Clone(); d.Company = "Halden Logistics"; return (x.Id, d); }));
+        int reads = _google.Reads, writes = _google.Writes;
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(450, r.Contacts);
+        Assert.Empty(r.Failed);
+        Assert.Equal(3, _google.Reads - reads);                         // 200 + 200 + 50
+        Assert.Equal(3, _google.Writes - writes);
+        Assert.All(many, id => Assert.Equal("Halden Logistics", (string)_google.Peek(id)["organizations"]![0]!["name"]!));
+        Assert.All(await _store.ListContactsAsync(Me), x => Assert.False(x.HasEdits));
+    }
+
+    [Fact]
+    public async Task Different_fields_go_in_separate_updates_so_nothing_else_is_rewritten()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_sofia, d => d.Company = "Halden Ltd");
+        await Edit(_fatima, d => d.Company = "Rao & Co");
+        await Edit(_kiran, d => d.Notes = "Met in Kochi");
+        var writes = _google.Writes;
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(3, r.Contacts);
+        Assert.Equal(2, _google.Writes - writes);                       // organizations, then biographies
+        Assert.Equal("+91 98450 12345", (string)_google.Peek(_kiran)["phoneNumbers"]![0]!["value"]!);
+    }
+
+    [Fact]
+    public async Task Contact_changed_in_google_mid_push_fails_alone()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_sofia, d => d.Company = "Halden Ltd");
+        await Edit(_fatima, d => d.Company = "Rao & Co");
+        _google.BeforeUpdate = () => _google.EditOutside(_sofia, p => Title(p, "Changed meanwhile"));
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(1, r.Contacts);
+        var f = Assert.Single(r.Failed);
+        Assert.Equal(_sofia, f.Id);
+        Assert.Equal("Changed meanwhile", (string)_google.Peek(_sofia)["organizations"]![0]!["title"]!);   // not overwritten
+        Assert.True((await Row(_sofia)).HasEdits);
+        Assert.Equal("Rao & Co", (string)_google.Peek(_fatima)["organizations"]![0]!["name"]!);
+    }
+
+    [Fact]
     public async Task Saving_a_draft_equal_to_google_clears_it()
     {
         await _sync.CheckAsync(Me, _google);

@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using System.Net;
 
 namespace Peepz.Core;
@@ -179,57 +180,80 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
         // Label changes first, in bulk: one call per label instead of one per person.
         var skip = await PushMembershipsAsync(account, api, waiting.Where(r => !r.Recreate && r.Draft is not null).ToList(), pushed, failed, ct);
 
-        // Everything else one contact at a time, checked against Google's latest copy.
-        foreach (var row in waiting.Where(r => !skip.Contains(r.Id) && r.HasEdits))
+        var rest = waiting.Where(r => !skip.Contains(r.Id) && r.HasEdits).ToList();
+
+        // Contacts Google deleted that you chose to recreate: one create each (rare).
+        foreach (var row in rest.Where(r => r.Recreate))
         {
-            var name = DisplayName(row.Current);
             try
             {
-                if (row.Recreate)
+                var created = await api.CreatePersonAsync(PersonMapper.NewPerson(row.Current, userGroupIds, Resource), ct);
+                var m = PersonMapper.FromPerson(created, userGroupIds);
+                await store.DeleteContactsAsync(account, [row.Id], ct);
+                await store.SaveContactsAsync(account, [new ContactRow { Id = m.Id, Etag = m.Etag, Base = m.Data, Photo = m.Photo }], ct);
+                pushed.Add(row.Id);
+            }
+            catch (HttpRequestException ex) { failed.Add(new(row.Id, DisplayName(row.Current), ex.Message)); }
+        }
+
+        // Field edits, 200 at a time: one read of Google's latest copies, then one update per field mask.
+        foreach (var chunk in rest.Where(r => !r.Recreate).Chunk(IPeopleApi.MaxBatch))
+        {
+            var save = new List<ContactRow>();
+            void Fail(ContactRow r, string message)
+            {
+                pushed.Remove(r.Id);
+                failed.Add(new(r.Id, DisplayName(r.Current), message));
+                save.Add(r);
+            }
+
+            Dictionary<string, JsonObject?> fresh;
+            try { fresh = await api.GetPeopleAsync(chunk.Select(r => r.ResourceName).ToList(), ct); }
+            catch (HttpRequestException ex) { foreach (var r in chunk) Fail(r, ex.Message); await store.SaveContactsAsync(account, save, ct); continue; }
+
+            var ready = new List<(ContactRow Row, JsonObject Body, string Mask)>();
+            foreach (var row in chunk)
+            {
+                if (fresh.GetValueOrDefault(row.ResourceName) is not { } person)
                 {
-                    var created = await api.CreatePersonAsync(PersonMapper.NewPerson(row.Current, userGroupIds, Resource), ct);
-                    var m = PersonMapper.FromPerson(created, userGroupIds);
-                    await store.DeleteContactsAsync(account, [row.Id], ct);
-                    await store.SaveContactsAsync(account, [new ContactRow { Id = m.Id, Etag = m.Etag, Base = m.Data, Photo = m.Photo }], ct);
-                    pushed.Add(row.Id);
+                    // Deleted in Google since the last check: the same choice as a check would give.
+                    pushed.Remove(row.Id);
+                    row.GoneAt = _clock.GetUtcNow();
+                    held++; newConflicts++;
+                    save.Add(row);
                     continue;
                 }
-
-                var fresh = await api.GetPersonAsync(row.ResourceName, ct);
-                var latest = PersonMapper.FromPerson(fresh, userGroupIds);
+                var latest = PersonMapper.FromPerson(person, userGroupIds);
                 if (latest.Etag != row.Etag)
                 {
                     // Also true after this push's own label changes, which then merge as no change.
                     var outcome = ContactMerge.Merge(row, latest.Data, latest.Etag, latest.UpdatedAt);
                     row.Merged = [.. outcome.Merged.Except(pushed.Contains(row.Id) ? ["groups"] : [])];
-                    if (row.Held) { newConflicts += outcome.Conflicts.Count; held++; pushed.Remove(row.Id); await store.SaveContactsAsync(account, [row], ct); continue; }
+                    if (row.Held) { newConflicts += outcome.Conflicts.Count; held++; pushed.Remove(row.Id); save.Add(row); continue; }
                 }
                 var fields = row.Draft is null ? [] : ContactFields.Changed(row.Base, row.Draft).ToList();
-                if (fields.Count == 0) { row.Tidy(); await store.SaveContactsAsync(account, [row], ct); continue; }
+                if (fields.Count == 0) { row.Tidy(); save.Add(row); continue; }
+                var (body, mask) = PersonMapper.ApplyTo(person, row.Draft!, fields, userGroupIds, Resource);
+                ready.Add((row, body, mask));
+            }
 
-                var (body, mask) = PersonMapper.ApplyTo(fresh, row.Draft!, fields, userGroupIds, Resource);
-                var updated = PersonMapper.FromPerson(await api.UpdatePersonAsync(row.ResourceName, body, mask, ct), userGroupIds);
-                row.Base = updated.Data; row.Draft = null; row.Etag = updated.Etag; row.Photo = updated.Photo; row.Merged = [];
-                await store.SaveContactsAsync(account, [row], ct);
-                pushed.Add(row.Id);
-            }
-            catch (EtagMismatchException)
+            // One update per mask, so a call never rewrites a field that didn't change.
+            foreach (var batch in ready.GroupBy(x => x.Mask))
             {
-                pushed.Remove(row.Id);
-                failed.Add(new(row.Id, name, "Changed in Google while pushing. Check Google, then push again."));
+                Dictionary<string, PersonUpdate> results;
+                try { results = await api.UpdatePeopleAsync(batch.ToDictionary(x => x.Row.ResourceName, x => x.Body), batch.Key, ct); }
+                catch (HttpRequestException ex) { foreach (var x in batch) Fail(x.Row, ex.Message); continue; }
+                foreach (var (row, _, _) in batch)
+                {
+                    var r = results.GetValueOrDefault(row.ResourceName);
+                    if (r?.Person is null) { Fail(row, r?.Error ?? "Google didn't say what went wrong."); continue; }
+                    var updated = PersonMapper.FromPerson(r.Person, userGroupIds);
+                    row.Base = updated.Data; row.Draft = null; row.Etag = updated.Etag; row.Photo = updated.Photo; row.Merged = [];
+                    save.Add(row);
+                    pushed.Add(row.Id);
+                }
             }
-            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
-            {
-                pushed.Remove(row.Id);
-                row.GoneAt = _clock.GetUtcNow();
-                await store.SaveContactsAsync(account, [row], ct);
-                held++; newConflicts++;
-            }
-            catch (HttpRequestException ex)
-            {
-                pushed.Remove(row.Id);
-                failed.Add(new(row.Id, name, ex.Message));
-            }
+            await store.SaveContactsAsync(account, save, ct);
         }
         return new PushResult(pushed.Count, groups.Count(g => g.Pushed), held, failed, newConflicts);
     }

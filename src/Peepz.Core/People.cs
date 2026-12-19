@@ -11,9 +11,13 @@ public interface IPeopleApi
     /// </summary>
     Task<ConnectionsPage> ListConnectionsAsync(string? syncToken, CancellationToken ct = default);
     Task<List<GoogleGroup>> ListGroupsAsync(CancellationToken ct = default);
-    Task<JsonObject> GetPersonAsync(string resourceName, CancellationToken ct = default);
-    /// <summary>Throws <see cref="EtagMismatchException"/> if the person changed since <c>person.etag</c>.</summary>
-    Task<JsonObject> UpdatePersonAsync(string resourceName, JsonObject person, string updatePersonFields, CancellationToken ct = default);
+    /// <summary>Up to <see cref="MaxBatch"/> people in one call. A person Google doesn't have maps to null.</summary>
+    Task<Dictionary<string, JsonObject?>> GetPeopleAsync(IReadOnlyCollection<string> resourceNames, CancellationToken ct = default);
+    /// <summary>
+    /// Updates up to <see cref="MaxBatch"/> people in one call, all with the same field mask. Each body carries
+    /// its etag; a person changed in Google since then comes back as a failure, and the others still go.
+    /// </summary>
+    Task<Dictionary<string, PersonUpdate>> UpdatePeopleAsync(IReadOnlyDictionary<string, JsonObject> people, string updatePersonFields, CancellationToken ct = default);
     Task<JsonObject> CreatePersonAsync(JsonObject person, CancellationToken ct = default);
     Task<GoogleGroup> CreateGroupAsync(string name, CancellationToken ct = default);
     Task<GoogleGroup> RenameGroupAsync(string resourceName, string etag, string name, CancellationToken ct = default);
@@ -24,7 +28,11 @@ public interface IPeopleApi
     Task<GroupModifyResult> ModifyGroupMembersAsync(string groupResourceName, IReadOnlyCollection<string> add, IReadOnlyCollection<string> remove, CancellationToken ct = default);
 
     const int MaxGroupModify = 1000;
+    const int MaxBatch = 200;
 }
+
+/// <summary>One person's result from a batch update: Google's new copy, or why it didn't take.</summary>
+public sealed record PersonUpdate(JsonObject? Person, string? Error, bool EtagMismatch = false);
 
 /// <summary>People Google didn't find, and people it wouldn't remove because it's their last group.</summary>
 public sealed record GroupModifyResult(List<string> NotFound, List<string> CannotRemove);
