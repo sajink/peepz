@@ -21,6 +21,10 @@ public interface IPeopleApi
     Task<JsonObject> CreatePersonAsync(JsonObject person, CancellationToken ct = default);
     /// <summary>Deletes one contact. Google takes no etag here. Throws HttpRequestException 404 if it's already gone.</summary>
     Task DeletePersonAsync(string resourceName, CancellationToken ct = default);
+    /// <summary>Sets the contact's photo (JPEG bytes). Returns the updated person. Takes no etag.</summary>
+    Task<JsonObject> UpdatePhotoAsync(string resourceName, byte[] jpeg, CancellationToken ct = default);
+    /// <summary>Removes the contact's photo. Returns the updated person. Takes no etag.</summary>
+    Task<JsonObject> DeletePhotoAsync(string resourceName, CancellationToken ct = default);
     Task<GoogleGroup> CreateGroupAsync(string name, CancellationToken ct = default);
     Task<GoogleGroup> RenameGroupAsync(string resourceName, string etag, string name, CancellationToken ct = default);
     /// <summary>

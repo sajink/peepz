@@ -97,6 +97,10 @@ public sealed class ContactRow
     public bool Recreate { get; set; }
     /// <summary>You marked it to be deleted in Google on the next push. The draft is kept so undo restores it.</summary>
     public bool Delete { get; set; }
+    /// <summary>Set when this contact was merged into another: the id of the one that stays.</summary>
+    public string? MergedInto { get; set; }
+    /// <summary>"set" (a new photo waits in the photos table) or "remove"; null when Google has your photo.</summary>
+    public string? PhotoChange { get; set; }
     /// <summary>Google changed a contact you marked for deletion: you look at it before it goes.</summary>
     public DateTimeOffset? ChangedBeforeDelete { get; set; }
     /// <summary>Arrived on the latest check.</summary>
@@ -106,7 +110,7 @@ public sealed class ContactRow
     public string? Photo { get; set; }
 
     public bool Held => GoneAt is not null || ChangedBeforeDelete is not null || Conflicts.Count > 0;
-    public bool HasEdits => Recreate || Delete || (Draft is not null && !ContactFields.Same(Base, Draft));
+    public bool HasEdits => Recreate || Delete || PhotoChange is not null || (Draft is not null && !ContactFields.Same(Base, Draft));
     public ContactData Current => Draft ?? Base;
 
     /// <summary>Drops the draft once it matches Google again.</summary>
@@ -139,6 +143,8 @@ public sealed class AccountRow
     public DateTimeOffset? LastCheck { get; set; }
     /// <summary>Google refresh token, protected with ASP.NET Data Protection before it gets here.</summary>
     public string? RefreshToken { get; set; }
+    /// <summary>Pairs you said aren't the same person, as "idA|idB" with the ids in order.</summary>
+    public List<string> NotDupes { get; set; } = [];
 }
 
 public static class Json

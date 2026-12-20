@@ -12,8 +12,9 @@ v1 covers the core loop:
 - bulk add to group and set company
 - the push list
 - the manual Check Google, with conflicts
-
-Photos are shown but not edited, and finding duplicates isn't built yet. The [ux/](ux/) prototype has both.
+- contact photos: pick or drop an image, crop, remove
+- possible duplicates: side by side, pick values, merge
+- delete contacts
 
 ## Layout
 

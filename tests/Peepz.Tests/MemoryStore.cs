@@ -48,4 +48,18 @@ internal sealed class MemoryStore : IPeepzStore
         _accounts[account] = W(row);
         return Task.CompletedTask;
     }
+
+    private readonly Dictionary<(string, string), byte[]> _photos = [];
+    public Task<byte[]?> GetPhotoAsync(string account, string id, CancellationToken ct = default) =>
+        Task.FromResult(_photos.TryGetValue((account, id), out var b) ? b : null);
+    public Task SavePhotoAsync(string account, string id, byte[] jpeg, CancellationToken ct = default)
+    {
+        _photos[(account, id)] = jpeg;
+        return Task.CompletedTask;
+    }
+    public Task DeletePhotoAsync(string account, string id, CancellationToken ct = default)
+    {
+        _photos.Remove((account, id));
+        return Task.CompletedTask;
+    }
 }

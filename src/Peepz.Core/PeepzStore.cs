@@ -19,6 +19,11 @@ public interface IPeepzStore
 
     Task<AccountRow> GetAccountAsync(string account, CancellationToken ct = default);
     Task SaveAccountAsync(string account, AccountRow row, CancellationToken ct = default);
+
+    /// <summary>A new photo waiting to be pushed (JPEG bytes).</summary>
+    Task<byte[]?> GetPhotoAsync(string account, string id, CancellationToken ct = default);
+    Task SavePhotoAsync(string account, string id, byte[] jpeg, CancellationToken ct = default);
+    Task DeletePhotoAsync(string account, string id, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -28,6 +33,7 @@ public interface IPeepzStore
 /// <item>PeepzContacts: RowKey = Google person id. Base/Draft/Conflicts/Merged are JSON strings.</item>
 /// <item>PeepzGroups: RowKey = Google contact group id, or "new-…" before its first push.</item>
 /// <item>PeepzAccounts: RowKey = "account": email, sync token, last check, protected refresh token.</item>
+/// <item>PeepzPhotos: RowKey = person id. A new photo before it's pushed, split into 60 KB binary columns.</item>
 /// </list>
 /// </summary>
 public sealed class PeepzStore(TableServiceClient service) : IPeepzStore
@@ -35,17 +41,21 @@ public sealed class PeepzStore(TableServiceClient service) : IPeepzStore
     public const string ContactsTable = "PeepzContacts";
     public const string GroupsTable = "PeepzGroups";
     public const string AccountsTable = "PeepzAccounts";
+    public const string PhotosTable = "PeepzPhotos";
+    private const int PhotoChunk = 60 * 1024;
     private const string AccountRowKey = "account";
 
     private readonly TableClient _contacts = service.GetTableClient(ContactsTable);
     private readonly TableClient _groups = service.GetTableClient(GroupsTable);
     private readonly TableClient _accounts = service.GetTableClient(AccountsTable);
+    private readonly TableClient _photos = service.GetTableClient(PhotosTable);
 
     public async Task EnsureTablesAsync(CancellationToken ct = default)
     {
         await _contacts.CreateIfNotExistsAsync(ct);
         await _groups.CreateIfNotExistsAsync(ct);
         await _accounts.CreateIfNotExistsAsync(ct);
+        await _photos.CreateIfNotExistsAsync(ct);
     }
 
     // ------------------------------------------------------------------ contacts
@@ -80,6 +90,8 @@ public sealed class PeepzStore(TableServiceClient service) : IPeepzStore
         GoneAt = e.GetDateTimeOffset("GoneAt"),
         Recreate = e.GetBoolean("Recreate") ?? false,
         Delete = e.GetBoolean("Delete") ?? false,
+        MergedInto = e.GetString("MergedInto"),
+        PhotoChange = e.GetString("PhotoChange"),
         ChangedBeforeDelete = e.GetDateTimeOffset("ChangedBeforeDelete"),
         Fresh = e.GetBoolean("Fresh") ?? false,
         Merged = Read<List<string>>(e, "Merged") ?? [],
@@ -95,6 +107,8 @@ public sealed class PeepzStore(TableServiceClient service) : IPeepzStore
         ["GoneAt"] = r.GoneAt,
         ["Recreate"] = r.Recreate,
         ["Delete"] = r.Delete,
+        ["MergedInto"] = r.MergedInto,
+        ["PhotoChange"] = r.PhotoChange,
         ["ChangedBeforeDelete"] = r.ChangedBeforeDelete,
         ["Fresh"] = r.Fresh,
         ["Merged"] = r.Merged.Count == 0 ? null : Write(r.Merged),
@@ -143,6 +157,7 @@ public sealed class PeepzStore(TableServiceClient service) : IPeepzStore
             SyncToken = v.GetString("SyncToken"),
             LastCheck = v.GetDateTimeOffset("LastCheck"),
             RefreshToken = v.GetString("RefreshToken"),
+            NotDupes = Read<List<string>>(v, "NotDupes") ?? [],
         };
     }
 
@@ -150,7 +165,33 @@ public sealed class PeepzStore(TableServiceClient service) : IPeepzStore
         _accounts.UpsertEntityAsync(new TableEntity(account, AccountRowKey)
         {
             ["Email"] = row.Email, ["SyncToken"] = row.SyncToken, ["LastCheck"] = row.LastCheck, ["RefreshToken"] = row.RefreshToken,
+            ["NotDupes"] = row.NotDupes.Count == 0 ? null : Write(row.NotDupes),
         }, TableUpdateMode.Replace, ct);
+
+    // ------------------------------------------------------------------ photos
+
+    public async Task<byte[]?> GetPhotoAsync(string account, string id, CancellationToken ct = default)
+    {
+        var e = await _photos.GetEntityIfExistsAsync<TableEntity>(account, id, cancellationToken: ct);
+        if (!e.HasValue) return null;
+        var parts = e.Value!.GetInt32("Parts") ?? 0;
+        return [.. Enumerable.Range(0, parts).SelectMany(i => e.Value.GetBinary("P" + i) ?? [])];
+    }
+
+    public Task SavePhotoAsync(string account, string id, byte[] jpeg, CancellationToken ct = default)
+    {
+        // A table property holds at most 64 KB and an entity 1 MB, so a photo is split across columns.
+        if (jpeg.Length > 15 * PhotoChunk) throw new ArgumentException("Photo too large to store.", nameof(jpeg));
+        var e = new TableEntity(account, id) { ["Parts"] = (jpeg.Length + PhotoChunk - 1) / PhotoChunk };
+        for (var i = 0; i * PhotoChunk < jpeg.Length; i++) e["P" + i] = jpeg[(i * PhotoChunk)..Math.Min(jpeg.Length, (i + 1) * PhotoChunk)];
+        return _photos.UpsertEntityAsync(e, TableUpdateMode.Replace, ct);
+    }
+
+    public async Task DeletePhotoAsync(string account, string id, CancellationToken ct = default)
+    {
+        try { await _photos.DeleteEntityAsync(account, id, ETag.All, ct); }
+        catch (RequestFailedException ex) when (ex.Status == 404) { }
+    }
 
     // ------------------------------------------------------------------ helpers
 

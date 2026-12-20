@@ -112,6 +112,22 @@ public sealed class GooglePeopleApi(HttpClient http, Func<CancellationToken, Tas
     public Task DeletePersonAsync(string resourceName, CancellationToken ct = default) =>
         Send(HttpMethod.Delete, $"{resourceName}:deleteContact", null, ct);
 
+    public async Task<JsonObject> UpdatePhotoAsync(string resourceName, byte[] jpeg, CancellationToken ct = default)
+    {
+        var res = await Send(HttpMethod.Patch, $"{resourceName}:updateContactPhoto", new JsonObject
+        {
+            ["photoBytes"] = Convert.ToBase64String(jpeg),
+            ["personFields"] = PersonMapper.PersonFields,
+        }, ct);
+        return res["person"] as JsonObject ?? throw new HttpRequestException("Google didn't send the contact back after the photo change.");
+    }
+
+    public async Task<JsonObject> DeletePhotoAsync(string resourceName, CancellationToken ct = default)
+    {
+        var res = await Send(HttpMethod.Delete, $"{resourceName}:deleteContactPhoto?personFields={PersonMapper.PersonFields}", null, ct);
+        return res["person"] as JsonObject ?? throw new HttpRequestException("Google didn't send the contact back after the photo change.");
+    }
+
     private async Task<JsonObject> Send(HttpMethod method, string url, JsonObject? body, CancellationToken ct)
     {
         for (var attempt = 0; ; attempt++)

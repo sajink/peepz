@@ -178,8 +178,10 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
         // A draft can't point at a group whose creation failed.
         foreach (var r in waiting) r.Draft?.Groups.RemoveAll(g => !userGroupIds.Contains(g));
 
-        // Deletes first: other changes to these contacts don't need to go.
-        var deleting = waiting.Where(r => r.Delete).ToList();
+        // Deletes first: other changes to these contacts don't need to go. A copy merged into another
+        // contact waits until the end, so it's only deleted once the one that stays has reached Google.
+        var deleting = waiting.Where(r => r.Delete && r.MergedInto is null).ToList();
+        var mergedAway = waiting.Where(r => r.Delete && r.MergedInto is not null).ToList();
         (held, newConflicts) = await PushDeletesAsync(account, api, deleting, userGroupIds, pushed, failed, held, newConflicts, ct);
         waiting = waiting.Where(r => !r.Delete).ToList();
 
@@ -261,6 +263,46 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
             }
             await store.SaveContactsAsync(account, save, ct);
         }
+
+        // Photos last: Google's photo calls take no etag, so they go once the checked changes are in.
+        var failedIds = failed.Select(f => f.Id).ToHashSet();
+        foreach (var row in waiting.Where(r => r.PhotoChange is not null && !r.Recreate && !r.Held && !failedIds.Contains(r.Id)))
+        {
+            try
+            {
+                JsonObject person;
+                if (row.PhotoChange == "set")
+                {
+                    var jpeg = await store.GetPhotoAsync(account, row.Id, ct);
+                    if (jpeg is null) { row.PhotoChange = null; await store.SaveContactsAsync(account, [row], ct); continue; }
+                    person = await api.UpdatePhotoAsync(row.ResourceName, jpeg, ct);
+                }
+                else person = await api.DeletePhotoAsync(row.ResourceName, ct);
+                var m = PersonMapper.FromPerson(person, userGroupIds);
+                row.Photo = m.Photo; row.Etag = m.Etag; row.PhotoChange = null;
+                await store.SaveContactsAsync(account, [row], ct);
+                await store.DeletePhotoAsync(account, row.Id, ct);
+                pushed.Add(row.Id);
+            }
+            catch (HttpRequestException ex)
+            {
+                pushed.Remove(row.Id);
+                failed.Add(new(row.Id, DisplayName(row.Current), "Photo: " + ex.Message));
+                failedIds.Add(row.Id);
+            }
+        }
+
+        // Merged copies go once the contact they were merged into is fully in Google.
+        var byId = rows.ToDictionary(r => r.Id);
+        var mergeReady = new List<ContactRow>();
+        foreach (var row in mergedAway)
+        {
+            var keep = byId.GetValueOrDefault(row.MergedInto!);
+            if (keep is null || keep.Delete || (!keep.Held && !keep.HasEdits && !failedIds.Contains(keep.Id))) mergeReady.Add(row);
+            else failed.Add(new(row.Id, DisplayName(row.Current), $"Waits until {DisplayName(keep.Current)} reaches Google, so nothing from the merge is lost."));
+        }
+        (held, newConflicts) = await PushDeletesAsync(account, api, mergeReady, userGroupIds, pushed, failed, held, newConflicts, ct);
+
         return new PushResult(pushed.Count, groups.Count(g => g.Pushed), held, failed, newConflicts);
     }
 
@@ -317,11 +359,74 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
             // Deleted in Google already, or not in Google yet: those have their own choices.
             if (row.GoneAt is not null || row.Recreate) continue;
             row.Delete = delete;
+            row.MergedInto = null;
             row.ChangedBeforeDelete = null;
             rows.Add(row);
         }
         await store.SaveContactsAsync(account, rows, ct);
         return rows;
+    }
+
+    /// <summary>
+    /// Merges <paramref name="dropId"/> into <paramref name="keepId"/>: the one that stays takes
+    /// <paramref name="merged"/> as its draft, and the other is marked for deletion on the next push.
+    /// </summary>
+    public async Task<List<ContactRow>> MergeAsync(string account, string keepId, string dropId, ContactData merged, CancellationToken ct = default)
+    {
+        if (keepId == dropId) throw new ArgumentException("Pick two different contacts.");
+        var keep = await store.GetContactAsync(account, keepId, ct) ?? throw new KeyNotFoundException(keepId);
+        var drop = await store.GetContactAsync(account, dropId, ct) ?? throw new KeyNotFoundException(dropId);
+        foreach (var r in new[] { keep, drop })
+        {
+            if (r.Held) throw new InvalidOperationException($"{DisplayName(r.Current)} has a conflict with Google. Resolve it first.");
+            if (r.Recreate || r.Delete) throw new InvalidOperationException($"{DisplayName(r.Current)} is already being deleted or recreated.");
+        }
+        keep.Draft = merged;
+        keep.Tidy();
+        drop.Delete = true;
+        drop.MergedInto = keep.Id;
+        drop.ChangedBeforeDelete = null;
+        await store.SaveContactsAsync(account, [keep, drop], ct);
+        return [keep, drop];
+    }
+
+    /// <summary>Remembers that two contacts aren't the same person, so they stop showing as duplicates.</summary>
+    public async Task<List<string>> NotDuplicatesAsync(string account, string a, string b, bool same, CancellationToken ct = default)
+    {
+        var acct = await store.GetAccountAsync(account, ct);
+        var key = string.CompareOrdinal(a, b) < 0 ? $"{a}|{b}" : $"{b}|{a}";
+        acct.NotDupes.Remove(key);
+        if (!same) acct.NotDupes.Add(key);
+        await store.SaveAccountAsync(account, acct, ct);
+        return acct.NotDupes;
+    }
+
+    /// <summary>Stores a new photo (JPEG) for the next push.</summary>
+    public async Task<ContactRow> SetPhotoAsync(string account, string id, byte[] jpeg, CancellationToken ct = default)
+    {
+        if (jpeg.Length < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) throw new ArgumentException("Send the photo as a JPEG.");
+        if (jpeg.Length > 800 * 1024) throw new ArgumentException("That photo is over 800 KB after cropping. Try a smaller image.");
+        var row = await store.GetContactAsync(account, id, ct) ?? throw new KeyNotFoundException(id);
+        if (row.GoneAt is not null || row.Recreate) throw new InvalidOperationException("This contact isn't in Google right now. Resolve that first.");
+        await store.SavePhotoAsync(account, id, jpeg, ct);
+        row.PhotoChange = "set";
+        await store.SaveContactsAsync(account, [row], ct);
+        return row;
+    }
+
+    /// <summary>"remove" takes the photo off in Google on the next push; "undo" goes back to Google's photo.</summary>
+    public async Task<ContactRow> ChangePhotoAsync(string account, string id, string change, CancellationToken ct = default)
+    {
+        var row = await store.GetContactAsync(account, id, ct) ?? throw new KeyNotFoundException(id);
+        row.PhotoChange = change switch
+        {
+            "remove" => row.Photo is null ? null : "remove",
+            "undo" => null,
+            _ => throw new ArgumentException("Pick 'remove' or 'undo'.", nameof(change)),
+        };
+        await store.DeletePhotoAsync(account, id, ct);
+        await store.SaveContactsAsync(account, [row], ct);
+        return row;
     }
 
     /// <summary>
@@ -472,7 +577,7 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
 
     public async Task DiscardAllAsync(string account, CancellationToken ct = default)
     {
-        var rows = (await store.ListContactsAsync(account, ct)).Where(r => r.Draft is not null || r.Recreate || r.Delete).ToList();
+        var rows = (await store.ListContactsAsync(account, ct)).Where(r => r.Draft is not null || r.Recreate || r.Delete || r.PhotoChange is not null).ToList();
         // A contact you were going to recreate no longer exists in Google, so discarding it removes it.
         // So does one Google deleted while you had edits. A conflict without your edits is just Google's value.
         await store.DeleteContactsAsync(account, rows.Where(r => r.Recreate || r.GoneAt is not null).Select(r => r.Id), ct);
@@ -482,7 +587,10 @@ public sealed class SyncService(IPeepzStore store, TimeProvider? clock = null)
             foreach (var f in r.Conflicts.Keys.ToList()) ContactMerge.Resolve(r, f, "theirs");
             r.Draft = null;
             r.Delete = false;
+            r.MergedInto = null;
             r.ChangedBeforeDelete = null;
+            if (r.PhotoChange == "set") await store.DeletePhotoAsync(account, r.Id, ct);
+            r.PhotoChange = null;
         }
         await store.SaveContactsAsync(account, keep, ct);
         var groups = await store.ListGroupsAsync(account, ct);

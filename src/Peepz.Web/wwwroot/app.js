@@ -2,7 +2,7 @@
 // Every contact keeps `base` (what Google has, as of the last check or push) and `draft` (what you
 // see and edit). The push list is the difference between the two. Drafts save to the server as you go.
 
-const { createApp, reactive, computed, ref, nextTick, onMounted, watch } = Vue;
+const { createApp, reactive, computed, ref, nextTick, onMounted, watch, toRaw } = Vue;
 const LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ#'];
 const plain = (t) => (t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
 
@@ -11,7 +11,11 @@ const FIELDS = [
   ['emails', 'Email'], ['phones', 'Phone'], ['groups', 'Groups'],
   ['address', 'Address'], ['birthday', 'Birthday'], ['notes', 'Notes'],
 ];
-const LABEL = Object.fromEntries(FIELDS);
+const LABEL = { ...Object.fromEntries(FIELDS), photo: 'Photo' };
+const SCALARS = ['given', 'family', 'company', 'title', 'address', 'birthday', 'notes'];
+// Crop frame on screen, and the size of the JPEG sent to Google.
+const FRAME = { w: 260, h: 260, out: 512 };
+let photoVersion = 0;
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const TEXT = new Set(['given', 'family', 'company', 'title', 'address', 'birthday', 'notes']);
 // plain() is costly with 3000 names; names repeat between renders, so remember the results.
@@ -61,7 +65,10 @@ createApp({
       auth: 'loading',      // loading | out | in
       authNote: new URLSearchParams(location.search).has('denied') ? 'That Google account isn’t allowed to use peepz. Sign in with the account it was set up for.' : '',
       imported: false,
-      view: 'all',          // all | unsorted | fresh | incomplete | conflicts | group id
+      view: 'all',          // all | unsorted | fresh | incomplete | conflicts | dupes | group id
+      dupePick: {},         // per duplicate pair: which side each field comes from
+      dupeSwap: {},
+      dropOn: false,        // an image is being dragged over the editor's photo         // pairs where you chose to keep the other contact
       query: '',
       selected: [],
       anchor: null,
@@ -90,9 +97,10 @@ createApp({
     });
 
     // ---------------------------------------------------------------- loading
-    const fromServer = (r) => ({ ...r, draft: clone(r.draft || r.base), merged: r.merged || null, conflicts: r.conflicts || null, goneAt: r.goneAt ? Date.parse(r.goneAt) : null, changedBeforeDelete: r.changedBeforeDelete ? Date.parse(r.changedBeforeDelete) : null });
+    const fromServer = (r) => ({ ...r, draft: clone(r.draft || r.base), merged: r.merged || null, conflicts: r.conflicts || null, goneAt: r.goneAt ? Date.parse(r.goneAt) : null, changedBeforeDelete: r.changedBeforeDelete ? Date.parse(r.changedBeforeDelete) : null, photoV: ++photoVersion });
     function applyState(s) {
       groups.splice(0, groups.length, ...s.groups);
+      notDupes.value = new Set(s.notDupes || []);
       contacts.splice(0, contacts.length, ...s.contacts.map(fromServer));
       index.value = new Map(contacts.map((c) => [c.id, c]));
       ui.lastPull = s.lastCheck ? Date.parse(s.lastCheck) : null;
@@ -130,6 +138,7 @@ createApp({
     let saveTimer = null, saving = null;
     function touch(...cs) {
       cs.forEach((c) => pending.add(c.id));
+      refreshDupesSoon();
       clearTimeout(saveTimer);
       saveTimer = setTimeout(flush, 600);
     }
@@ -173,7 +182,7 @@ createApp({
 
     const viewTitle = computed(() => ({
       all: 'All contacts', unsorted: 'Not in any group', fresh: 'New from Google',
-      incomplete: 'No email or phone', conflicts: 'Conflicts with Google',
+      incomplete: 'No email or phone', conflicts: 'Conflicts with Google', dupes: 'Possible duplicates',
     }[ui.view] || groupById(ui.view)?.name));
 
     // Search text per contact, built once per draft change rather than on every keystroke.
@@ -284,7 +293,7 @@ createApp({
       if (!k) { k = computed(() => FIELDS.filter(([f]) => dirty(c, f)).map(([f]) => f)); dirtyCache.set(c, k); }
       return k.value;
     }
-    const rowDirty = (c) => c.recreate || c.delete || dirtyFields(c).length > 0;
+    const rowDirty = (c) => c.recreate || c.delete || !!c.photoChange || dirtyFields(c).length > 0;
 
     // Typing in the editor saves the open contact.
     let watchedId = null;
@@ -358,7 +367,7 @@ createApp({
         // A contact being deleted shows only that: its other edits won't go.
         if (c.delete) { out.push({ c, items: [], held: held(c), del: true }); return; }
         const fs = dirtyFields(c);
-        if (!fs.length && !c.recreate) return;
+        if (!fs.length && !c.recreate && !c.photoChange) return;
         const items = [];
         fs.forEach((f) => {
           if (f === 'groups') {
@@ -369,6 +378,7 @@ createApp({
             items.push({ f, from: fmt(f, c.base[f]), to: fmt(f, c.draft[f]) });
           }
         });
+        if (c.photoChange) items.push({ f: 'photo', photo: c.photoChange });
         if (items.length || c.recreate) out.push({ c, items, held: held(c), recreate: c.recreate });
       });
       return out;
@@ -446,6 +456,161 @@ createApp({
         say(on ? `${who} will be deleted in Google when you push` : `${who} won’t be deleted`);
       } catch (e) { failed(e); }
     }
+    // ---------------------------------------------------------------- photos
+    // What to show for a contact: a new photo waiting here, nothing if it's being removed, or Google's.
+    const photoSrc = (c) => c.photoChange === 'set' ? `/api/contacts/${encodeURIComponent(c.id)}/photo?v=${c.photoV}`
+      : c.photoChange === 'remove' ? null : c.photo;
+    const fileInput = ref(null);
+    const crop = reactive({ open: false, src: null, iw: 0, ih: 0, zoom: 1, x: 0, y: 0, saving: false });
+    const baseScale = computed(() => (crop.iw ? Math.max(FRAME.w / crop.iw, FRAME.h / crop.ih) : 1));
+    function clampPan() {
+      const s = baseScale.value * crop.zoom;
+      const mx = Math.max(0, (crop.iw * s - FRAME.w) / 2), my = Math.max(0, (crop.ih * s - FRAME.h) / 2);
+      crop.x = Math.max(-mx, Math.min(mx, crop.x));
+      crop.y = Math.max(-my, Math.min(my, crop.y));
+    }
+    const imgStyle = computed(() => {
+      const s = baseScale.value * crop.zoom;
+      return { width: crop.iw * s + 'px', height: crop.ih * s + 'px', transform: `translate(calc(-50% + ${crop.x}px), calc(-50% + ${crop.y}px))` };
+    });
+    function pickImage() { fileInput.value.value = ''; fileInput.value.click(); }
+    function onFile(e) { const f = e.target.files[0]; if (f) loadFile(f); }
+    function dropImage(e) {
+      const f = [...(e.dataTransfer?.files || [])].find((x) => x.type.startsWith('image/'));
+      if (f) loadFile(f);
+    }
+    function loadFile(file) {
+      if (!file.type.startsWith('image/')) return say('That file isn’t an image. Use a JPG, PNG or WebP.');
+      if (file.size > 15 * 1024 * 1024) return say('That image is over 15 MB. Pick a smaller one.');
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => Object.assign(crop, { open: true, src: url, iw: img.naturalWidth, ih: img.naturalHeight, zoom: 1, x: 0, y: 0 });
+      img.onerror = () => say('That image couldn’t be read. Try a JPG or PNG.');
+      img.src = url;
+    }
+    let pan = null;
+    function panStart(e) { pan = { px: e.clientX, py: e.clientY, x: crop.x, y: crop.y }; e.currentTarget.setPointerCapture(e.pointerId); }
+    function panMove(e) { if (!pan) return; crop.x = pan.x + e.clientX - pan.px; crop.y = pan.y + e.clientY - pan.py; clampPan(); }
+    function panEnd() { pan = null; }
+    function panKey(e) {
+      const d = { ArrowLeft: [8, 0], ArrowRight: [-8, 0], ArrowUp: [0, 8], ArrowDown: [0, -8] }[e.key];
+      if (!d) return; e.preventDefault(); crop.x += d[0]; crop.y += d[1]; clampPan();
+    }
+    function zoomWheel(e) { crop.zoom = Math.min(4, Math.max(1, crop.zoom - e.deltaY * 0.002)); clampPan(); }
+    // Draws the framed part at 512×512 and sends it as a JPEG. It reaches Google on the next push.
+    async function applyCrop() {
+      const c = open.value; if (!c || crop.saving) return;
+      crop.saving = true;
+      try {
+        const k = FRAME.out / FRAME.w, s = baseScale.value * crop.zoom;
+        const img = new Image();
+        await new Promise((ok, bad) => { img.onload = ok; img.onerror = bad; img.src = crop.src; });
+        const cv = document.createElement('canvas'); cv.width = cv.height = FRAME.out;
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, FRAME.out, FRAME.out);
+        ctx.drawImage(img, (FRAME.w / 2 + crop.x - (crop.iw * s) / 2) * k, (FRAME.h / 2 + crop.y - (crop.ih * s) / 2) * k, crop.iw * s * k, crop.ih * s * k);
+        const blob = await new Promise((ok) => cv.toBlob(ok, 'image/jpeg', 0.88));
+        await flush();
+        const r = await fetch(`/api/contacts/${encodeURIComponent(c.id)}/photo`, { method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'image/jpeg' }, body: blob });
+        if (r.status === 401) throw new AuthError('Your session ended. Sign in again.');
+        const data = await r.json().catch(() => null);
+        if (!r.ok) throw new Error(data?.title || data?.detail || `The server couldn’t do that (${r.status}).`);
+        replaceContact(data);
+        URL.revokeObjectURL(crop.src);
+        crop.open = false;
+        say(`New photo for ${fullName(c.draft)}. It goes to Google when you push.`);
+      } catch (e) { failed(e); }
+      finally { crop.saving = false; }
+    }
+    function closeCrop() { if (crop.src) URL.revokeObjectURL(crop.src); crop.open = false; }
+    async function photoChange(c, change) {
+      try {
+        await flush();
+        replaceContact(await call('POST', `/api/contacts/${encodeURIComponent(c.id)}/photo`, { change }));
+        say(change === 'remove' ? `${fullName(c.draft)}’s photo will be removed in Google when you push` : 'Kept the photo Google has');
+      } catch (e) { failed(e); }
+    }
+
+    // ---------------------------------------------------------------- duplicates
+    // Contacts that share an email, a phone number (last 10 digits) or a full name. Bucketed by those
+    // keys so nothing compares every pair; a key shared by more than 6 people is too common to mean much.
+    const notDupes = ref(new Set());
+    // Finding pairs reads every contact, so it doesn't follow each keystroke: it reruns when the
+    // contact list changes, and a second after you stop editing.
+    const dupeTick = ref(0);
+    let dupeTimer;
+    function refreshDupesSoon() { clearTimeout(dupeTimer); dupeTimer = setTimeout(() => dupeTick.value++, 1000); }
+    const normName = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const richness = (d) => SCALARS.filter((f) => d[f]).length + d.emails.length + d.phones.length + d.groups.length;
+    const dupePairs = computed(() => {
+      void dupeTick.value; void contacts.length; void index.value;
+      const all = toRaw(contacts).map(toRaw), rawById = (id) => toRaw(toRaw(index.value).get(id));
+      const buckets = new Map();
+      const add = (k, id, why) => { let b = buckets.get(k); if (!b) buckets.set(k, (b = { why, ids: [] })); if (!b.ids.includes(id)) b.ids.push(id); };
+      for (const c of all) {
+        if (c.delete || c.goneAt || c.recreate) continue;
+        const d = c.draft;
+        for (const e of d.emails) if (e.value.trim()) add('e:' + e.value.trim().toLowerCase(), c.id, 'email');
+        for (const p of d.phones) { const dg = p.value.replace(/\D/g, ''); if (dg.length >= 8) add('p:' + dg.slice(-10), c.id, 'phone'); }
+        const g = normName(d.given), f = normName(d.family);
+        if (g && f) add(`n:${g}|${f}`, c.id, 'name');
+      }
+      const pairs = new Map();
+      for (const { why, ids } of buckets.values()) {
+        if (ids.length < 2 || ids.length > 6) continue;
+        for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+          const [x, y] = ids[i] < ids[j] ? [ids[i], ids[j]] : [ids[j], ids[i]];
+          const key = `${x}|${y}`;
+          if (notDupes.value.has(key)) continue;
+          let p = pairs.get(key);
+          if (!p) pairs.set(key, (p = { key, x, y, why: new Set() }));
+          p.why.add(why);
+        }
+      }
+      return [...pairs.values()].map((p) => {
+        const X = rawById(p.x), Y = rawById(p.y);
+        // The fuller contact stays, unless you swap them.
+        let [a, b] = richness(X.draft) >= richness(Y.draft) ? [p.x, p.y] : [p.y, p.x];
+        if (ui.dupeSwap[p.key]) [a, b] = [b, a];
+        return { key: p.key, a, b, why: [...p.why] };
+      }).map((p) => ({ ...p, name: plainOf(fullName(rawById(p.a).draft)) })).sort((p, q) => (p.name < q.name ? -1 : p.name > q.name ? 1 : 0));
+    });
+    const WHY = { email: 'same email', phone: 'same phone number', name: 'same name' };
+    const whyText = (p) => { const w = p.why.map((x) => WHY[x]); return w.join(w.length > 2 ? ', ' : ' and ').replace(/^./, (m) => m.toUpperCase()); };
+    function picks(p) { return (ui.dupePick[p.key + p.a] ||= {}); }
+    function mergeRows(p) {
+      const a = byId(p.a).draft, b = byId(p.b).draft, pick = picks(p);
+      return SCALARS.filter((f) => a[f] || b[f]).map((f) => {
+        if (!(f in pick)) pick[f] = a[f] ? 'a' : 'b';
+        return { f, label: LABEL[f], a: a[f], b: b[f], differ: !!(a[f] && b[f] && a[f] !== b[f]) };
+      });
+    }
+    function mergeList(p, f) {
+      const all = [...byId(p.a).draft[f], ...byId(p.b).draft[f]];
+      const key = (x) => f === 'phones' ? x.value.replace(/\D/g, '').slice(-10) : x.value.trim().toLowerCase();
+      return all.filter((x, i) => x.value.trim() && all.findIndex((y) => key(y) === key(x)) === i);
+    }
+    async function merge(p) {
+      const A = byId(p.a), B = byId(p.b), pick = picks(p);
+      const d = clone(A.draft);
+      SCALARS.forEach((f) => { if (pick[f] === 'b') d[f] = B.draft[f]; });
+      d.emails = clone(mergeList(p, 'emails'));
+      d.phones = clone(mergeList(p, 'phones'));
+      d.groups = [...new Set([...A.draft.groups, ...B.draft.groups])];
+      try {
+        await flush();
+        (await call('POST', '/api/contacts/merge', { keep: A.id, drop: B.id, draft: d })).forEach(replaceContact);
+        say(`Merged into ${fullName(d)}. The other copy is deleted in Google when you push.`);
+      } catch (e) { failed(e); }
+    }
+    async function notDupe(p, same = false) {
+      try {
+        notDupes.value = new Set(await call('POST', '/api/dupes', { a: p.a, b: p.b, same }));
+        if (!same) say('Marked as different people');
+      } catch (e) { failed(e); }
+    }
+    function openFromDupes(id) { go('all'); ui.openId = id; nextTick(() => scrollToRow(id)); }
+
     function deleteSelected() { const ids = [...ui.selected]; clearSel(); markDelete(ids, true); }
     const deleteCount = computed(() => changes.value.filter((x) => x.del && !x.held).length);
     function undoGroupChange(c, gid, wasAdded) {
@@ -655,7 +820,8 @@ createApp({
         if (ui.auth !== 'in') return;
         const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
         if (e.key === 'Escape') {
-          if (ui.picker) { ui.picker = false; document.activeElement?.blur(); }
+          if (crop.open) closeCrop();
+          else if (ui.picker) { ui.picker = false; document.activeElement?.blur(); }
           else if (ui.outbox) ui.outbox = false;
           else if (ui.groupMenu || ui.companyPrompt) { ui.groupMenu = false; ui.companyPrompt = false; }
           else if (typing) document.activeElement.blur();
@@ -664,11 +830,11 @@ createApp({
           else ui.openId = null;
           return;
         }
-        if (typing || ui.picker) return;
+        if (typing || ui.picker || crop.open) return;
         if (e.ctrlKey || e.metaKey || e.altKey) return;
         if (e.key === '/') { e.preventDefault(); const q = document.getElementById('search'); q?.focus(); q?.select(); return; }
         if ((e.key === 'l' || e.key === 'L') && !ui.outbox) { e.preventDefault(); openPicker(); return; }
-        if (ui.outbox) return;
+        if (ui.outbox || ui.view === 'dupes') return;
         const ids = visible.value.map((c) => c.id);
         const move = (step) => {
           const i = ids.indexOf(ui.openId);
@@ -690,6 +856,8 @@ createApp({
     return {
       ui, me, groups, contacts, visible, open, counts, viewTitle, changes, groupChanges, changeCount,
       LABEL, fullName, initials, groupById, isGroup, hue, dirty, rowDirty, fmt, isSel, allSel, markDelete, deleteSelected, deleteCount,
+      photoSrc, fileInput, crop, FRAME, imgStyle, clampPan, pickImage, onFile, dropImage, panStart, panMove, panEnd, panKey, zoomWheel, applyCrop, closeCrop, photoChange,
+      dupePairs, whyText, mergeRows, mergeList, merge, notDupe, openFromDupes,
       rowClick, toggle, toggleAll, clearSel, addToGroup, removeFromGroup, toggleGroup, setCompany,
       addItem, removeItem, undoField, undoContact, undoGroupChange, createGroup, renameGroup, undoGroup,
       dragStart, drop, byId, pull, push, discardAll, simulate, ago, go,

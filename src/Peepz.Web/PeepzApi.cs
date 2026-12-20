@@ -25,6 +25,9 @@ public sealed class AccountLocks
 
 public sealed record DraftIn(string Id, ContactData Draft);
 public sealed record DeleteIn(string[] Ids, bool Delete);
+public sealed record PhotoIn(string Change);
+public sealed record MergeIn(string Keep, string Drop, ContactData Draft);
+public sealed record DupeIn(string A, string B, bool Same);
 public sealed record GroupIn(string Name);
 public sealed record ResolveIn(string? Field, string Pick);
 
@@ -75,6 +78,51 @@ public static class PeepzApi
                 return Results.Ok(rows.Select(ContactOut));
             }
             catch (KeyNotFoundException) { return Results.Problem("That contact no longer exists. Refresh to see the latest.", statusCode: 404); }
+        });
+
+        // A new photo, already cropped to a square JPEG in the browser. Waits here until the next push.
+        api.MapPut("/contacts/{id}/photo", async (string id, HttpRequest req, ClaimsPrincipal user, SyncService sync, AccountLocks locks, CancellationToken ct) =>
+        {
+            if (req.ContentLength is > 1024 * 1024) return Results.Problem("That photo is too large. Try a smaller image.", statusCode: 413);
+            using var buffer = new MemoryStream();
+            await req.Body.CopyToAsync(buffer, ct);
+            if (buffer.Length > 1024 * 1024) return Results.Problem("That photo is too large. Try a smaller image.", statusCode: 413);
+            using var _ = await locks.TakeAsync(Account(user), ct);
+            try { return Results.Ok(ContactOut(await sync.SetPhotoAsync(Account(user), id, buffer.ToArray(), ct))); }
+            catch (KeyNotFoundException) { return Results.Problem("That contact no longer exists. Refresh to see the latest.", statusCode: 404); }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException) { return Results.Problem(ex.Message, statusCode: 400); }
+        });
+
+        api.MapGet("/contacts/{id}/photo", async (string id, ClaimsPrincipal user, IPeepzStore store, HttpResponse res, CancellationToken ct) =>
+        {
+            var jpeg = await store.GetPhotoAsync(Account(user), id, ct);
+            res.Headers.CacheControl = "no-store";
+            return jpeg is null ? Results.NotFound() : Results.File(jpeg, "image/jpeg");
+        });
+
+        // change: "remove" takes the photo off in Google on the next push; "undo" keeps Google's photo.
+        api.MapPost("/contacts/{id}/photo", async (string id, PhotoIn input, ClaimsPrincipal user, SyncService sync, AccountLocks locks, CancellationToken ct) =>
+        {
+            using var _ = await locks.TakeAsync(Account(user), ct);
+            try { return Results.Ok(ContactOut(await sync.ChangePhotoAsync(Account(user), id, input.Change, ct))); }
+            catch (KeyNotFoundException) { return Results.Problem("That contact no longer exists. Refresh to see the latest.", statusCode: 404); }
+            catch (ArgumentException ex) { return Results.Problem(ex.Message, statusCode: 400); }
+        });
+
+        // Merges two contacts: Keep takes Draft, Drop is deleted in Google once Keep has been pushed.
+        api.MapPost("/contacts/merge", async (MergeIn input, ClaimsPrincipal user, SyncService sync, AccountLocks locks, CancellationToken ct) =>
+        {
+            using var _ = await locks.TakeAsync(Account(user), ct);
+            try { return Results.Ok((await sync.MergeAsync(Account(user), input.Keep, input.Drop, Clean(input.Draft), ct)).Select(ContactOut)); }
+            catch (KeyNotFoundException) { return Results.Problem("That contact no longer exists. Refresh to see the latest.", statusCode: 404); }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException) { return Results.Problem(ex.Message, statusCode: 400); }
+        });
+
+        // "Not the same person" (same: false), or undoing that (same: true).
+        api.MapPost("/dupes", async (DupeIn input, ClaimsPrincipal user, SyncService sync, AccountLocks locks, CancellationToken ct) =>
+        {
+            using var _ = await locks.TakeAsync(Account(user), ct);
+            return Results.Ok(await sync.NotDuplicatesAsync(Account(user), input.A, input.B, input.Same, ct));
         });
 
         api.MapPost("/groups", async (GroupIn input, ClaimsPrincipal user, IPeepzStore store, AccountLocks locks, CancellationToken ct) =>
@@ -159,6 +207,10 @@ public static class PeepzApi
         // Development with the made-up Google: pretend someone edited contacts in Google.
         api.MapPost("/dev/outside-edits", (IPeopleApiFactory people) =>
             people is FakePeopleApiFactory fake ? Results.Ok(new { message = fake.Api.SimulateOutsideChanges() }) : Results.NotFound());
+
+        // Photos pushed to the made-up Google live in memory; this stands in for Google's photo URLs.
+        api.MapGet("/dev/fake-photo/{id}", (string id, IPeopleApiFactory people) =>
+            people is FakePeopleApiFactory fake && fake.Api.Photo(id) is { } jpeg ? Results.File(jpeg, "image/jpeg") : Results.NotFound());
     }
 
     private static string Account(ClaimsPrincipal user) =>
@@ -180,6 +232,7 @@ public static class PeepzApi
         {
             lastCheck = acct.LastCheck,
             imported = acct.SyncToken is not null,
+            notDupes = acct.NotDupes,
             groups = groups.OrderBy(g => g.Name, StringComparer.CurrentCultureIgnoreCase).Select(GroupOut),
             contacts = contacts.Select(ContactOut),
         };
@@ -196,6 +249,8 @@ public static class PeepzApi
         goneAt = r.GoneAt,
         recreate = r.Recreate,
         delete = r.Delete,
+        mergedInto = r.MergedInto,
+        photoChange = r.PhotoChange,
         changedBeforeDelete = r.ChangedBeforeDelete,
         fresh = r.Fresh,
         merged = r.Merged.Count == 0 ? null : r.Merged,

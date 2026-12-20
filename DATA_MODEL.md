@@ -12,7 +12,8 @@ rows are one partition, so writes batch 100 at a time.
 |-----------------|-----------------------------------------------|-----------------------------------------|
 | `PeepzContacts` | Google person id (`c123…`, no `people/`)      | One contact: Google's copy and yours    |
 | `PeepzGroups`   | Google group id, or `new-…` until first push  | User contact groups (labels)            |
-| `PeepzAccounts` | `account`                                     | Email, sync token, last check, refresh token |
+| `PeepzAccounts` | `account`                                     | Email, sync token, last check, refresh token, pairs that aren't duplicates |
+| `PeepzPhotos`   | Google person id                              | A new photo before it's pushed (JPEG, split into 60 KB binary columns `P0…`) |
 
 ### PeepzContacts
 
@@ -26,9 +27,11 @@ rows are one partition, so writes batch 100 at a time.
 | `Recreate`   | You chose to recreate it; the next push creates a new contact                          |
 | `Delete`     | You marked it for deletion; the next push deletes it in Google (the draft stays for undo) |
 | `ChangedBeforeDelete` | Google changed it after you marked it; it waits for Keep it or Delete anyway  |
+| `MergedInto` | Set on a copy merged into another contact: the id of the one that stays                |
+| `PhotoChange` | `set` (a new photo waits in `PeepzPhotos`) or `remove`; empty when Google has your photo |
 | `Fresh`      | Arrived on the latest check (the "New from Google" view)                               |
 | `Merged`     | JSON: fields Google changed that merged without asking, on the latest check            |
-| `Photo`      | Google's photo URL (read-only in v1)                                                   |
+| `Photo`      | Google's photo URL                                                                     |
 | `HasEdits`, `Held` | Flags kept as columns for queries                                                |
 
 `Base` and `Draft` hold the fields peepz shows: given and family name, company and job title (the first
@@ -99,8 +102,22 @@ If Google deleted it too, it's simply removed here.
    - Entries peepz doesn't show are kept as they are, for example a second organisation or the My Contacts
      membership. Google's reply becomes the new `Base`, and the draft is cleared.
    - A contact changed in Google between the read and the update fails alone on its etag; the others go.
-5. A failure leaves that contact in the push list with the reason, and everything else still goes. A failure
+5. **Photos go last**, one call each (`updateContactPhoto` or `deleteContactPhoto`). Neither takes an etag, so
+   they only go for contacts whose checked changes went through. The photo is cropped to a 512×512 JPEG in
+   the browser before it's stored.
+6. **Merged copies go at the very end.** A copy merged into another contact is deleted only once the contact
+   that stays has reached Google with no changes left, so nothing from the merge is lost. Until then it
+   stays in the push list with the reason.
+7. A failure leaves that contact in the push list with the reason, and everything else still goes. A failure
    could be an etag clash, Google refusing a value, or a contact Google no longer has when its label is sent.
 
 Calls go one after another, never in parallel, because Google asks for one user's mutations to be sent in
 sequence. A bulk edit of 2000 contacts takes about 20 calls; adding 1000 people to a label takes one.
+
+## Possible duplicates
+
+Found in the browser, from contacts that share an email, a phone number (last 10 digits) or a full name.
+Contacts are bucketed by those keys, so nothing compares every pair; a key shared by more than 6 people is
+skipped as too common. "Not the same person" is kept in the account row (`NotDupes`, as `idA|idB`).
+Merging gives the contact that stays a draft with the values you picked, plus the emails, phones and groups
+of both; the other is marked for deletion with `MergedInto`. A photo isn't carried over from the copy.

@@ -447,6 +447,129 @@ public class SyncTests
         Assert.False((await Row(_kiran)).HasEdits);
     }
 
+    private static readonly byte[] Jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 0xFF, 0xD9];
+
+    [Fact]
+    public async Task New_photo_waits_then_goes_to_google()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await _sync.SetPhotoAsync(Me, _kiran, Jpeg);
+        Assert.True((await Row(_kiran)).HasEdits);
+        Assert.Null(_google.Photo(_kiran));
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Equal(1, r.Contacts);
+        Assert.Equal(Jpeg, _google.Photo(_kiran));
+        var row = await Row(_kiran);
+        Assert.False(row.HasEdits);
+        Assert.NotNull(row.Photo);
+        Assert.Null(await _store.GetPhotoAsync(Me, _kiran));            // stored copy cleared once pushed
+
+        var check = await _sync.CheckAsync(Me, _google);                // our own photo change isn't reported back
+        Assert.Equal(0, check.Updated);
+        Assert.Equal(0, check.Conflicts);
+    }
+
+    [Fact]
+    public async Task Photo_and_field_edits_on_one_contact_both_go()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Edit(_sofia, d => d.Title = "Founder");
+        await _sync.SetPhotoAsync(Me, _sofia, Jpeg);
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Empty(r.Failed);
+        Assert.Equal("Founder", (string)_google.Peek(_sofia)["organizations"]![0]!["title"]!);
+        Assert.Equal(Jpeg, _google.Photo(_sofia));
+    }
+
+    [Fact]
+    public async Task Removing_a_photo_and_undo()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await _sync.SetPhotoAsync(Me, _kiran, Jpeg);
+        await _sync.PushAsync(Me, _google);
+
+        await _sync.ChangePhotoAsync(Me, _kiran, "remove");
+        await _sync.ChangePhotoAsync(Me, _kiran, "undo");
+        Assert.False((await Row(_kiran)).HasEdits);
+
+        await _sync.ChangePhotoAsync(Me, _kiran, "remove");
+        await _sync.PushAsync(Me, _google);
+        Assert.Null(_google.Photo(_kiran));
+        Assert.Null((await Row(_kiran)).Photo);
+    }
+
+    [Fact]
+    public async Task Not_a_jpeg_is_refused()
+    {
+        await _sync.CheckAsync(Me, _google);
+        await Assert.ThrowsAsync<ArgumentException>(() => _sync.SetPhotoAsync(Me, _kiran, [1, 2, 3, 4]));
+    }
+
+    [Fact]
+    public async Task Merge_updates_the_one_that_stays_then_deletes_the_copy()
+    {
+        var copy = _google.AddPerson(new ContactData { Given = "Kiran", Family = "Rao", Phones = [new() { Value = "+91 90000 11111", Type = "work" }], Groups = [_clients] });
+        await _sync.CheckAsync(Me, _google);
+        var keep = (await Row(_kiran)).Base.Clone();
+        keep.Phones.Add(new() { Value = "+91 90000 11111", Type = "work" });
+        keep.Groups = [.. keep.Groups.Union([_clients])];
+
+        await _sync.MergeAsync(Me, _kiran, copy, keep);
+        Assert.Equal(_kiran, (await Row(copy)).MergedInto);
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.Empty(r.Failed);
+        Assert.False(_google.Exists(copy));
+        Assert.Contains("+91 90000 11111", _google.Peek(_kiran)["phoneNumbers"]!.AsArray().Select(x => (string?)x!["value"]));
+        Assert.Contains("contactGroups/" + _clients, _google.Peek(_kiran)["memberships"]!.ToJsonString());
+        Assert.Null(await _store.GetContactAsync(Me, copy));
+    }
+
+    [Fact]
+    public async Task Merged_copy_stays_if_the_one_that_stays_did_not_reach_google()
+    {
+        var copy = _google.AddPerson(new ContactData { Given = "Sofia", Family = "Copy" });
+        await _sync.CheckAsync(Me, _google);
+        var keep = (await Row(_sofia)).Base.Clone();
+        keep.Title = "Merged title";
+        await _sync.MergeAsync(Me, _sofia, copy, keep);
+        _google.BeforeUpdate = () => _google.EditOutside(_sofia, p => Title(p, "Changed meanwhile"));
+
+        var r = await _sync.PushAsync(Me, _google);
+
+        Assert.True(_google.Exists(copy));                               // not deleted: the merge didn't land
+        Assert.Contains(r.Failed, f => f.Id == copy);
+        Assert.True((await Row(copy)).Delete);
+    }
+
+    [Fact]
+    public async Task Undoing_a_merge_keeps_the_copy()
+    {
+        var copy = _google.AddPerson(new ContactData { Given = "Kiran", Family = "Rao" });
+        await _sync.CheckAsync(Me, _google);
+        await _sync.MergeAsync(Me, _kiran, copy, (await Row(_kiran)).Base.Clone());
+        await _sync.MarkDeleteAsync(Me, [copy], false);
+
+        await _sync.PushAsync(Me, _google);
+
+        Assert.True(_google.Exists(copy));
+        Assert.Null((await Row(copy)).MergedInto);
+    }
+
+    [Fact]
+    public async Task Not_the_same_person_is_remembered()
+    {
+        var list = await _sync.NotDuplicatesAsync(Me, "b", "a", same: false);
+        Assert.Equal(["a|b"], list);
+        Assert.Equal(["a|b"], (await _store.GetAccountAsync(Me)).NotDupes);
+        Assert.Empty(await _sync.NotDuplicatesAsync(Me, "a", "b", same: true));
+    }
+
     [Fact]
     public async Task Saving_a_draft_equal_to_google_clears_it()
     {

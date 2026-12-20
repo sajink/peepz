@@ -82,6 +82,10 @@
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4.5h10M3 8h6M3 11.5h3"/></svg>
           <span class="flex-1 text-left">No email or phone</span><span class="text-[12.5px] text-ink-3">{{ counts.incomplete }}</span>
         </button>
+        <button class="nav-item" :class="{on: ui.view==='dupes'}" @click="go('dupes'); ui.openId=null">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="3.5" width="7" height="9" rx="1.5"/><path d="M6.5 3.5V3a1.5 1.5 0 0 1 1.5-1.5h4A1.5 1.5 0 0 1 13.5 3v7a1.5 1.5 0 0 1-1.5 1.5h-2.5"/></svg>
+          <span class="flex-1 text-left">Possible duplicates</span><span class="text-[12.5px] text-ink-3">{{ dupePairs.length }}</span>
+        </button>
         <button v-if="counts.conflicts" class="nav-item" :class="{on: ui.view==='conflicts'}" @click="go('conflicts')">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" class="text-alert"><path d="M8 2.5 14 13H2z"/><path d="M8 6.5v3M8 11.3v.2"/></svg>
           <span class="flex-1 text-left">Conflicts</span><span class="rounded-full bg-alert px-1.5 text-[11.5px] font-medium text-white">{{ counts.conflicts }}</span>
@@ -101,12 +105,12 @@
             <select class="mb-1 rounded border border-rule bg-white px-2 py-1 text-[13px] md:hidden" :value="ui.view" @change="go($event.target.value)">
               <option value="all">All contacts</option><option value="unsorted">Not in any group</option>
               <option v-for="g in groups" :value="g.id">{{ g.name }}</option>
-              <option value="incomplete">No email or phone</option><option v-if="counts.conflicts" value="conflicts">Conflicts</option>
+              <option value="incomplete">No email or phone</option><option value="dupes">Possible duplicates</option><option v-if="counts.conflicts" value="conflicts">Conflicts</option>
             </select>
             <h1 class="truncate text-[22px] font-semibold leading-tight tracking-[-0.015em]">{{ viewTitle }}</h1>
           </div>
           <button v-if="isGroup(ui.view) && !ui.target" class="btn-line" @click="openTarget(ui.view)">Add people</button>
-          <label class="relative w-full sm:w-[300px]">
+          <label v-show="ui.view!=='dupes'" class="relative w-full sm:w-[300px]">
             <svg class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-3" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
             <input id="search" v-model="ui.query" @keydown="searchKey" type="search" placeholder="Search name, company, email, phone"
                    class="w-full rounded-[6px] border border-rule bg-paper/50 py-[7px] pr-8 pl-8 text-[14px] placeholder:text-ink-3 focus:border-ink-2 focus:bg-white focus:outline-none">
@@ -121,11 +125,56 @@
             <span class="flex-1">Adding to <b class="font-semibold">{{ groupById(ui.target).name }}</b> · {{ members.length }}</span>
             <button class="btn-ink" @click="closeTarget">Done</button>
           </div>
-          <div class="row-grid items-center border-b border-rule py-2 pr-8 pl-3 text-[12.5px] text-ink-3">
+          <div v-show="ui.view!=='dupes'" class="row-grid items-center border-b border-rule py-2 pr-8 pl-3 text-[12.5px] text-ink-3">
             <label class="grid place-items-center"><input type="checkbox" class="accent-ink" :checked="allSel" @change="toggleAll" aria-label="Select all"></label>
             <span class="px-2">Name</span><span class="px-2">Phone</span><span class="col-email px-2">Email</span><span class="col-company px-2">Company</span><span class="px-2">{{ ui.target ? 'Add' : 'Groups' }}</span>
           </div>
           <div class="relative min-h-0 flex-1">
+          <!-- Possible duplicates: covers the list, which stays mounted underneath -->
+          <div v-if="ui.view==='dupes'" class="absolute inset-0 z-[5] overflow-y-auto bg-sheet px-5 py-5">
+            <p class="mb-5 max-w-[62ch] text-[14px] text-ink-2">Contacts that share an email, a phone number or a full name. Pick the value to keep where the two differ; emails, phones and groups from both are kept. The extra copy is deleted in Google when you push, after the one that stays has its changes.</p>
+            <div v-if="!dupePairs.length" class="py-16 text-center">
+              <p class="text-[16px] font-medium">No likely duplicates</p>
+              <p class="mt-1 text-[14px] text-ink-2">Contacts sharing an email, phone number or full name show up here.</p>
+            </div>
+            <article v-for="p in dupePairs.slice(0, ui.dupeShow || 40)" :key="p.key" class="mb-5 max-w-[860px] overflow-hidden rounded-[8px] border border-rule">
+              <header class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-rule bg-paper/40 px-4 py-2.5">
+                <span class="text-[13.5px] text-ink-2">{{ whyText(p) }}</span>
+                <span class="flex-1"></span>
+                <button class="btn-quiet" @click="notDupe(p)">Not the same person</button>
+                <button class="btn-ink" @click="merge(p)">Merge</button>
+              </header>
+              <div class="grid grid-cols-[110px_1fr_1fr] text-[14px]">
+                <div class="border-b border-rule"></div>
+                <div v-for="(id, i) in [p.a, p.b]" :key="id" class="flex items-baseline gap-2 border-b border-l border-rule px-3 py-1.5 text-[12.5px]">
+                  <button class="font-medium text-ink-2 hover:text-ink hover:underline" @click="openFromDupes(id)">{{ i ? 'This copy is deleted' : 'This copy stays' }}</button>
+                  <span class="flex-1"></span>
+                  <button v-if="i" class="text-ink-3 hover:text-ink" @click="ui.dupeSwap[p.key]=!ui.dupeSwap[p.key]">Keep this one instead</button>
+                </div>
+                <template v-for="r in mergeRows(p)" :key="r.f">
+                  <div class="border-b border-rule/60 px-4 py-2 text-[12.5px] text-ink-3">{{ r.label }}</div>
+                  <label v-for="side in ['a','b']" :key="side"
+                         class="flex items-start gap-2 border-b border-l border-rule/60 px-3 py-2"
+                         :class="r.differ ? ['cursor-pointer', ui.dupePick[p.key+p.a][r.f]===side && 'bg-pick/60'] : 'cursor-default'">
+                    <input v-if="r.differ" type="radio" :name="p.key+r.f" :value="side" v-model="ui.dupePick[p.key+p.a][r.f]" class="mt-1 accent-ink">
+                    <span class="min-w-0 break-words" :class="{'text-ink-3': !r[side]}">{{ r[side] ? fmt(r.f, r[side]) : '—' }}</span>
+                  </label>
+                </template>
+                <div class="border-b border-rule/60 px-4 py-2 text-[12.5px] text-ink-3">Photo</div>
+                <div v-for="id in [p.a, p.b]" :key="id" class="border-b border-l border-rule/60 px-3 py-2">
+                  <img v-if="photoSrc(byId(id))" :src="photoSrc(byId(id))" alt="" referrerpolicy="no-referrer" class="size-8 rounded-full object-cover">
+                  <span v-else class="text-ink-3">—</span>
+                </div>
+                <div class="px-4 py-2 text-[12.5px] text-ink-3">Kept from both</div>
+                <div class="col-span-2 border-l border-rule/60 px-3 py-2 text-[13.5px] text-ink-2">
+                  <span v-for="x in [...mergeList(p,'emails'), ...mergeList(p,'phones')]" class="mr-4 inline-block">{{ x.value }}</span>
+                  <span v-for="g in [...new Set([...byId(p.a).draft.groups, ...byId(p.b).draft.groups])]" class="mr-3 inline-flex items-center gap-1.5 whitespace-nowrap">
+                    <span class="dot" :style="{background:`oklch(0.68 0.12 ${groupById(g)?.hue})`}"></span>{{ groupById(g)?.name }}</span>
+                </div>
+              </div>
+            </article>
+            <button v-if="dupePairs.length > (ui.dupeShow || 40)" class="btn-line" @click="ui.dupeShow=(ui.dupeShow||40)+40">Show more ({{ dupePairs.length - (ui.dupeShow || 40) }} left)</button>
+          </div>
           <!-- Only the rows on screen are rendered; the padding stands in for the rest. -->
           <div v-if="visible.length && win.scrolled" class="pointer-events-none absolute inset-x-0 top-0 z-[1] flex h-[28px] items-center border-b border-rule/70 bg-sheet/95 pr-8 pl-[52px] text-[13px] font-semibold text-ink-2 backdrop-blur-sm" aria-hidden="true">{{ ui.letter }}</div>
           <div ref="listEl" class="absolute inset-0 overflow-y-auto [scrollbar-width:none]" @scroll.passive="onListScroll">
@@ -140,7 +189,7 @@
               <span v-else-if="rowDirty(c)" class="absolute top-1.5 bottom-1.5 left-0 w-[3px] rounded-r bg-hl" :title="c.delete ? 'Deleted in Google when you push' : 'Has changes not pushed yet'"></span>
               <label class="grid place-items-center" @click.stop><input type="checkbox" class="accent-ink" :checked="isSel(c.id)" @change="toggle(c.id)" :aria-label="'Select '+fullName(c.draft)"></label>
               <div class="flex min-w-0 items-center gap-2.5 px-2">
-                <img v-if="c.photo" :src="c.photo" alt="" loading="lazy" referrerpolicy="no-referrer" class="size-7 flex-none rounded-full object-cover">
+                <img v-if="photoSrc(c)" :src="photoSrc(c)" alt="" loading="lazy" referrerpolicy="no-referrer" class="size-7 flex-none rounded-full object-cover">
                 <span v-else class="grid size-7 flex-none place-items-center rounded-full text-[11.5px] font-semibold"
                       :style="c.draft.groups[0] ? {background:`oklch(0.93 0.04 ${hue(c.draft.groups[0])})`, color:`oklch(0.38 0.08 ${hue(c.draft.groups[0])})`} : {background:'var(--color-paper)', color:'var(--color-ink-2)'}">{{ initials(c.draft) }}</span>
                 <span class="truncate font-medium"><s v-if="c.delete" class="text-ink-3">{{ fullName(c.draft) }}</s><span v-else :class="{hl: dirty(c,'given')||dirty(c,'family')}">{{ fullName(c.draft) }}</span></span>
@@ -266,7 +315,7 @@
         </footer>
       </section>
 
-      <section v-else-if="open" :key="open.id"
+      <section v-else-if="open && ui.view!=='dupes'" :key="open.id"
                class="flex w-full flex-none flex-col border-l border-rule lg:w-[420px]">
         <header class="flex items-center gap-2 px-6 pt-4">
           <button class="btn-quiet -ml-2 lg:hidden" @click="ui.openId=null">‹ Back</button>
@@ -278,9 +327,20 @@
         <div class="flex-1 overflow-y-auto px-6 pb-8">
           <div class="flex items-start gap-4">
             <div class="flex-none pt-1">
-              <img v-if="open.photo" :src="open.photo" alt="" referrerpolicy="no-referrer" class="size-[76px] rounded-full object-cover">
-              <span v-else class="grid size-[76px] place-items-center rounded-full text-[24px] font-semibold"
-                    :style="open.draft.groups[0] ? {background:`oklch(0.93 0.04 ${hue(open.draft.groups[0])})`, color:`oklch(0.38 0.08 ${hue(open.draft.groups[0])})`} : {background:'var(--color-paper)', color:'var(--color-ink-2)'}">{{ initials(open.draft) }}</span>
+              <button class="group/photo relative block size-[76px] rounded-full" @click="pickImage" :disabled="!!open.goneAt || open.recreate"
+                      @dragover.prevent="ui.dropOn=true" @dragleave="ui.dropOn=false" @drop.prevent="ui.dropOn=false; dropImage($event)"
+                      :aria-label="photoSrc(open) ? 'Change photo' : 'Add photo'">
+                <img v-if="photoSrc(open)" :src="photoSrc(open)" alt="" referrerpolicy="no-referrer" class="size-full rounded-full object-cover">
+                <span v-else class="grid size-full place-items-center rounded-full text-[24px] font-semibold"
+                      :style="open.draft.groups[0] ? {background:`oklch(0.93 0.04 ${hue(open.draft.groups[0])})`, color:`oklch(0.38 0.08 ${hue(open.draft.groups[0])})`} : {background:'var(--color-paper)', color:'var(--color-ink-2)'}">{{ initials(open.draft) }}</span>
+                <span class="absolute inset-0 grid place-items-center rounded-full bg-ink/55 text-[12px] font-medium text-white opacity-0 group-hover/photo:opacity-100 group-focus-visible/photo:opacity-100 group-disabled/photo:hidden">{{ photoSrc(open) ? 'Change' : 'Add photo' }}</span>
+                <span v-if="open.photoChange" class="pointer-events-none absolute -inset-[4px] rounded-full border-[3px] border-hl"></span>
+                <span v-if="ui.dropOn" class="pointer-events-none absolute -inset-[4px] rounded-full border-2 border-ink"></span>
+              </button>
+              <div class="mt-1 flex justify-center gap-2 text-[12px]">
+                <button v-if="photoSrc(open)" class="text-ink-3 hover:text-ink" @click="photoChange(open,'remove')">Remove</button>
+                <button v-if="open.photoChange" class="text-ink-3 hover:text-ink" @click="photoChange(open,'undo')">Undo</button>
+              </div>
             </div>
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap gap-x-1.5 [&>input]:min-w-[3ch] [&>input]:max-w-full [&>input]:[field-sizing:content]">
@@ -387,7 +447,7 @@
         </div>
       </section>
 
-      <section v-else class="hidden w-[420px] flex-none flex-col items-center justify-center border-l border-rule px-10 text-center lg:flex">
+      <section v-else-if="ui.view!=='dupes'" class="hidden w-[420px] flex-none flex-col items-center justify-center border-l border-rule px-10 text-center lg:flex">
         <p class="text-[15px] font-medium">Pick a contact to edit</p>
         <p class="mt-1.5 text-[13.5px] leading-relaxed text-ink-3">
           <kbd class="rounded border border-rule px-1">↑</kbd> <kbd class="rounded border border-rule px-1">↓</kbd> move,
@@ -507,7 +567,7 @@
           </button>
           <div v-if="x.del" class="flex items-center gap-3 border-b border-rule/60 py-1.5 text-[14px]">
             <span class="w-[84px] flex-none text-[12.5px] text-ink-3">Contact</span>
-            <span class="flex-1"><span class="hl">Delete from Google</span> <span class="text-ink-3">(can’t be undone after the push)</span></span>
+            <span class="flex-1"><span class="hl">Delete from Google</span><span v-if="x.c.mergedInto && byId(x.c.mergedInto)" class="text-ink-2">, merged into {{ fullName(byId(x.c.mergedInto).draft) }}</span> <span class="text-ink-3">(can’t be undone after the push)</span></span>
             <button class="text-[12.5px] text-ink-3 hover:text-ink" @click="markDelete([x.c.id], false)">Undo</button>
           </div>
           <div v-if="x.recreate" class="flex items-center gap-3 border-b border-rule/60 py-1.5 text-[14px]">
@@ -523,11 +583,16 @@
                 <button class="ml-1 text-[12px] text-ink-3 hover:text-ink" @click="undoGroupChange(x.c,g,false)">Undo</button></span>
             </span>
             <span v-else class="min-w-0 flex-1 break-words">
+              <template v-if="i.photo==='set'"><img :src="photoSrc(x.c)" alt="" class="inline size-8 rounded-full object-cover align-middle"> <span class="hl">New photo</span></template>
+              <span v-else-if="i.photo==='remove'" class="hl">Remove photo</span>
+              <template v-else>
               <s v-if="i.from!=='—'" class="text-ink-3">{{ i.from }}</s>
               <span v-if="i.from!=='—'" class="text-ink-3"> → </span>
               <span class="hl">{{ i.to }}</span>
+              </template>
             </span>
-            <button v-if="!i.groups" class="text-[12.5px] text-ink-3 hover:text-ink" @click="undoField(x.c,i.f)">Undo</button>
+            <button v-if="i.photo" class="text-[12.5px] text-ink-3 hover:text-ink" @click="photoChange(x.c,'undo')">Undo</button>
+            <button v-else-if="!i.groups" class="text-[12.5px] text-ink-3 hover:text-ink" @click="undoField(x.c,i.f)">Undo</button>
           </div>
         </div>
       </div>
@@ -565,6 +630,31 @@
         </li>
       </ul>
       <p class="border-t border-rule px-4 py-2 text-[12.5px] text-ink-3">↑ ↓ to choose, Enter to start adding</p>
+    </div>
+  </div>
+
+  <!-- ============ PHOTO CROP ============ -->
+  <input ref="fileInput" type="file" accept="image/*" class="hidden" @change="onFile">
+  <div v-if="crop.open" class="fixed inset-0 z-50 grid place-items-center bg-ink/40 p-4" @click.self="closeCrop">
+    <div role="dialog" aria-modal="true" aria-labelledby="crop-title" class="w-full max-w-[420px] rounded-[10px] bg-white p-5 shadow-[0_20px_50px_-20px_rgb(26_34_50/.5)]">
+      <h2 id="crop-title" class="text-[19px] font-semibold tracking-[-0.01em]">Photo for {{ open ? fullName(open.draft) : '' }}</h2>
+      <p class="mt-0.5 mb-4 text-[13.5px] text-ink-2">Drag to position, use the slider or the mouse wheel to zoom.</p>
+      <div class="relative mx-auto cursor-grab touch-none overflow-hidden rounded-full bg-paper select-none active:cursor-grabbing"
+           :style="{width: FRAME.w+'px', height: FRAME.h+'px'}"
+           tabindex="0" aria-label="Photo position. Use the arrow keys to move it." @keydown="panKey"
+           @pointerdown="panStart" @pointermove="panMove" @pointerup="panEnd" @pointercancel="panEnd" @wheel.prevent="zoomWheel">
+        <img :src="crop.src" alt="" draggable="false" class="pointer-events-none absolute top-1/2 left-1/2 max-w-none" :style="imgStyle">
+      </div>
+      <label class="mx-auto mt-4 flex max-w-[260px] items-center gap-3 text-[12.5px] text-ink-3">
+        <span>Zoom</span>
+        <input type="range" min="1" max="4" step="0.01" v-model.number="crop.zoom" @input="clampPan" class="flex-1 accent-ink">
+      </label>
+      <div class="mt-5 flex items-center gap-2">
+        <button class="btn-quiet -ml-2" @click="pickImage">Choose another image</button>
+        <span class="flex-1"></span>
+        <button class="btn-line" @click="closeCrop">Cancel</button>
+        <button class="btn-ink" :disabled="crop.saving" @click="applyCrop">{{ crop.saving ? 'Saving…' : 'Use photo' }}</button>
+      </div>
     </div>
   </div>
 

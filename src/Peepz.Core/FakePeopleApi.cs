@@ -195,6 +195,38 @@ public sealed class FakePeopleApi : IPeopleApi
         }
     }
 
+    private readonly Dictionary<string, byte[]> _photos = [];
+    /// <summary>A photo pushed to the made-up Google, served in development at /api/dev/fake-photo/{id}.</summary>
+    public byte[]? Photo(string id) { lock (_lock) return _photos.GetValueOrDefault(id); }
+
+    public Task<JsonObject> UpdatePhotoAsync(string resourceName, byte[] jpeg, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            var id = resourceName["people/".Length..];
+            if (!_people.TryGetValue(id, out var e) || e.Deleted) throw new HttpRequestException("Not found", null, System.Net.HttpStatusCode.NotFound);
+            Writes++;
+            _photos[id] = jpeg;
+            var p = (JsonObject)e.Person.DeepClone();
+            p["photos"] = new JsonArray(new JsonObject { ["url"] = $"/api/dev/fake-photo/{id}?v={_version + 1}" });
+            return Task.FromResult(Store(id, p));
+        }
+    }
+
+    public Task<JsonObject> DeletePhotoAsync(string resourceName, CancellationToken ct = default)
+    {
+        lock (_lock)
+        {
+            var id = resourceName["people/".Length..];
+            if (!_people.TryGetValue(id, out var e) || e.Deleted) throw new HttpRequestException("Not found", null, System.Net.HttpStatusCode.NotFound);
+            Writes++;
+            _photos.Remove(id);
+            var p = (JsonObject)e.Person.DeepClone();
+            p.Remove("photos");
+            return Task.FromResult(Store(id, p));
+        }
+    }
+
     public bool Exists(string id) { lock (_lock) return _people.TryGetValue(id, out var e) && !e.Deleted; }
 
     public Task<GoogleGroup> CreateGroupAsync(string name, CancellationToken ct = default)
